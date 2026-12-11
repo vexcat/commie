@@ -28,7 +28,7 @@ python3 scripts/dev.py out/site 8787 [host]   # host defaults to 127.0.0.1
 
 Requires `clang-cl`, `lld-link`, `clang++` with clang/LLVM development headers (`clang-devel`, `llvm-devel`) and `xwin`.
 
-Windows corpus (registrations now; proxy/stub and binary work next):
+Windows corpus (registrations, proxy/stub tables):
 
 ```sh
 # wimlib, built locally (no root needed)
@@ -37,6 +37,7 @@ curl -LO https://wimlib.net/downloads/wimlib-1.14.4.tar.gz && tar xzf wimlib-1.1
 
 cargo run --release -- win-extract --iso Windows11.iso --lof LOF.iso --out vendor/windows/<build>
 cargo run --release -- win-reg --corpus vendor/windows/<build>   # -> out/winreg.json (used by build)
+cargo run --release -- win-proxy --corpus vendor/windows/<build> # -> out/proxy.json (used by build)
 ```
 
 Also requires `7z`, `wine` and `x86_64-w64-mingw32-gcc`.
@@ -177,6 +178,54 @@ What `build` does with it:
   value, with `appid` as a new kind. A class named like the interface sharing its GUID becomes
   "`<name>` proxy/stub", or "`<name>` class" if it isn't a proxy/stub.
 * The WOW64 capability isn't shown as a feature, since the 32-bit view implies it.
+
+### `win-proxy`
+
+Finds the MIDL proxy/stub tables in the corpus's x64 binaries (dedicated `*PS.dll`s and proxies
+merged into servers) and writes them to `out/proxy.json`.
+
+* **Tables:** a `ProxyFileInfo` per IDL file is found by shape: parallel null-terminated lists of
+  proxy and stub vtables whose headers name the same IID. Windows' own proxies drop the names
+  list and the IID lookup routine, and reduce the stub buffer vtables to a sentinel.
+* **Per interface:** the IID and method count (stub header), the base interface when the proxy
+  delegates to another DLL's (`pDelegatedIIDs`) or when its procedures are a prefix of another
+  interface's in the same file, and the `[async_uuid]` counterpart.
+* **Procedures:** the `-Oicf` format strings give each parameter's direction and NDR type.
+  * Types are structural (a struct is its member layout), except interface pointers (by IID),
+    GUIDs, system handles, and user-marshal types (named after their `<Type>_UserSize`
+    routine, found through imports, delay-load imports, ordinals in the corpus's own DLLs,
+    or PDB symbols).
+* **PDB symbols:** the public symbols of each binary's PDB come from the Microsoft symbol
+  server.
+  * Each PDB is reduced to its publics (`vendor/symbols/<pdb>/<GUID><age>/publics.gz`) and
+    deleted. `--offline` uses only the cache.
+  * The publics give the interface names (`_IFooStubVtbl`, `IID_IFoo`), the IDL file
+    (`<idl>_ProxyFileInfo`), and the names of `[call_as]` methods (the `IFoo_Bar_Proxy` local
+    proxies in a filled-in proxy vtable).
+* **Method names from vftables:** every binary holding a proxied interface's IID has its PDB
+  publics read for vftables named for the interface (`??_7CFoo@@6BIFoo@@@`). Each slot is
+  named after the function in it (`?Bar@CFoo@@...`), and its demangled parameter types are
+  kept.
+  * A vftable counts only if its IID is in the binary and slots 0–2 are QueryInterface, AddRef
+    and Release.
+  * A function that sits in several slots was folded with others, so it doesn't vote.
+  * A slot's C++ signature must fit its NDR procedure: the same parameter count, and the same
+    pointer depth where the wire type is a scalar.
+  * A name needs over two thirds of the votes of all vftables for the interface.
+  * On interfaces that SDK headers also describe, 9,961 of 9,973 names chosen this way match
+    the headers. The misses are mostly implementation-side wrappers (IMFTransform slots
+    implemented by `MFTProcessOutput`, ...).
+
+What `build` does with it:
+
+* Every proxied interface gets a **Proxy/stub** table: file, IDL file, method count, component.
+* An interface no header, metadata or type library describes gets a vtable from its proxy. Its
+  base's rows come first (IUnknown's when the base is unknown), then one row per method, in
+  one of two forms:
+  * Named from a vftable: the implementation's C++ types, with NDR directions.
+  * Otherwise: unnamed, with NDR types and directions.
+* A registry-only interface with a placeholder name takes the PDB's name; other differing names
+  become aliases.
 
 ## Site data (`out/site/data`, all `*.json.gz` except `meta.json`)
 

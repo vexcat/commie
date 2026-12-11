@@ -25,6 +25,8 @@ pub struct Cfg<'a> {
     pub tlb: &'a Path,
     /// Windows registrations (`commie win-reg`); skipped if missing.
     pub winreg: &'a Path,
+    /// Proxy/stub tables (`commie win-proxy`); skipped if absent.
+    pub proxy: &'a Path,
     pub out: &'a Path,
     pub web: &'a Path,
     /// SDK include dir, scanned for A/W name macros.
@@ -448,6 +450,12 @@ pub fn build(cfg: &Cfg) -> Result<()> {
     if cfg.winreg.exists() {
         let wr: crate::winreg::WinReg = serde_json::from_slice(&fs::read(cfg.winreg)?).with_context(|| cfg.winreg.display().to_string())?;
         crate::site_reg::merge(&wr, &mut ents, &mut by_guid, &mut by_name);
+        if cfg.proxy.exists() {
+            let doc: crate::proxy::ProxyDoc = serde_json::from_slice(&fs::read(cfg.proxy)?).with_context(|| cfg.proxy.display().to_string())?;
+            crate::site_proxy::merge(&doc, &wr, &mut ents, &mut by_guid, &mut by_name);
+        } else {
+            eprintln!("no {}; run `commie win-proxy` to include proxy/stub tables", cfg.proxy.display());
+        }
     } else {
         eprintln!("no {}; run `commie win-reg` to include Windows registrations", cfg.winreg.display());
     }

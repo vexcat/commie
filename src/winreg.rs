@@ -281,6 +281,8 @@ struct Manifest {
     /// `install` dependencies (deployment components list their members so).
     deps: Vec<Ident>,
     files: Vec<String>,
+    /// (destinationPath, name) of each installed file.
+    file_names: Vec<(String, String)>,
     /// (key path, values (name, type, value))
     keys: Vec<(String, Vec<(String, String, String)>)>,
 }
@@ -302,6 +304,7 @@ fn read_manifest(path: &Path) -> Result<Option<Manifest>> {
         lang: ident(ai).2,
         deps: Vec::new(),
         files: Vec::new(),
+        file_names: Vec::new(),
         keys: Vec::new(),
     };
     for n in root.children().filter(|n| n.is_element()) {
@@ -319,6 +322,7 @@ fn read_manifest(path: &Path) -> Result<Option<Manifest>> {
                 let dir = attr(n, "destinationPath");
                 if !dir.is_empty() {
                     m.files.push(format!("{}\\{}", dir.trim_end_matches('\\'), attr(n, "name")));
+                    m.file_names.push((dir.to_string(), attr(n, "name").to_string()));
                 }
             }
             "registryKeys" => {
@@ -640,17 +644,47 @@ fn read_packages(dir: &Path, index: &Index) -> Result<(HashMap<Ident, Pkg>, Hash
     Ok((pkgs.into_iter().map(|(k, (_, p))| (k, p)).collect(), referenced, finfo))
 }
 
-pub fn run(corpus: &Path, out: &Path) -> Result<()> {
-    let index: Index = serde_json::from_slice(&fs::read(corpus.join("index.json"))?)?;
+/// Newest version of every component (name, arch, language, token).
+fn current_manifests(corpus: &Path) -> Result<Vec<Manifest>> {
     let mdir = corpus.join("manifests");
     let paths: Vec<_> = fs::read_dir(&mdir)?.map(|e| e.map(|e| e.path())).collect::<Result<_, _>>()?;
     let mut manifests: Vec<Manifest> = paths.par_iter().map(|p| read_manifest(p)).collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
     eprintln!("{} manifests", manifests.len());
-
-    // Newest version per identity.
     manifests.sort_by(|a, b| a.ident.cmp(&b.ident).then_with(|| ver(&b.version).cmp(&ver(&a.version))).then_with(|| a.id.cmp(&b.id)));
     manifests.dedup_by(|b, a| a.ident == b.ident);
     eprintln!("{} current components", manifests.len());
+    Ok(manifests)
+}
+
+/// A file of a current component: where it lands on a system (`canon` form)
+/// and where the corpus keeps it.
+pub struct CompFile {
+    pub comp: String,
+    pub arch: String,
+    pub path: String,
+    pub file: std::path::PathBuf,
+}
+
+/// Every file of every current component, in component order.
+pub fn current_files(corpus: &Path) -> Result<Vec<CompFile>> {
+    let mut out = Vec::new();
+    for m in current_manifests(corpus)? {
+        let bits = if matches!(m.arch.as_str(), "wow64" | "x86") { 32 } else { 64 };
+        for (dest, name) in &m.file_names {
+            out.push(CompFile {
+                comp: m.id.clone(),
+                arch: m.arch.clone(),
+                path: canon(&expand(&format!("{}\\{name}", dest.trim_end_matches('\\')), bits), bits),
+                file: corpus.join("components").join(&m.id).join(name.replace('\\', "/")),
+            });
+        }
+    }
+    Ok(out)
+}
+
+pub fn run(corpus: &Path, out: &Path) -> Result<()> {
+    let index: Index = serde_json::from_slice(&fs::read(corpus.join("index.json"))?)?;
+    let manifests = current_manifests(corpus)?;
     let by_ident: HashMap<Ident, usize> = manifests.iter().enumerate().map(|(i, m)| (m.ident.clone(), i)).collect();
 
     // Feature labels: walk the package graph from roots; a component gets the
@@ -751,7 +785,6 @@ pub fn run(corpus: &Path, out: &Path) -> Result<()> {
         editions: index.editions.iter().map(|e| e.edition.clone()).collect(),
         ..Default::default()
     };
-    // Only components that register something are kept; `comp` indexes them.
     let regs: Vec<(u8, Regs)> = manifests.par_iter().map(|m| interpret(m, 0)).collect();
     let mut files_by_path: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, m) in manifests.iter().enumerate() {
@@ -778,6 +811,10 @@ pub fn run(corpus: &Path, out: &Path) -> Result<()> {
             wr.components.len() as u32 - 1
         })
     };
+    // Every current component is listed, so other passes (proxy/stub scan) can refer to any.
+    for i in 0..manifests.len() {
+        add_comp(i, &mut wr);
+    }
     let mut wanted: BTreeMap<String, ()> = BTreeMap::new();
     for (i, (bits, r)) in regs.into_iter().enumerate() {
         let empty = r.interfaces.is_empty() && r.classes.is_empty() && r.typelibs.is_empty() && r.appids.is_empty() && r.winrt.is_empty();

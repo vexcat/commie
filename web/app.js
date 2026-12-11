@@ -168,14 +168,20 @@ function renderVtable(e) {
       ? `${typeHtml(w.ret, e)} ${esc(w.projected || m.name)}(${w.params.map(p => `${p.out ? 'out ' : ''}${typeHtml(p.type, e)} <i>${esc(p.name)}</i>`).join(', ')})`
       : t
       ? `${typeHtml(m.ret, e)} ${esc(m.name)}(${(m.params || []).map((p, k) => `${attrTag(t.params[k].attrs)}${typeHtml(p, e)} <i>${esc(t.params[k].name)}</i>`).join(', ')})`
+      : m.ndr
+      ? `${typeHtml(m.ret, e)} ${m.name ? esc(m.name) : ''}(${(m.params || []).map((p, k) => `${attrTag(m.ndr[k])}${typeHtml(p, e)}`).join(', ')})`
       : `${typeHtml(m.ret, e)} ${esc(m.name)}(${(m.params || []).map(p => typeHtml(p, e)).join(', ')})`;
-    const anchor = own ? ` id="m-${esc(m.name)}"` : '';
-    const title = t && t.doc ? ` title="${esc(t.doc)}"` : '';
+    const anchor = own && m.name ? ` id="m-${esc(m.name)}"` : '';
+    const named = m.named === 'call_as' ? 'Named by its [call_as] local proxy in the PDB'
+      : m.named ? `Named by ${m.named.votes} of ${m.named.of} implementing vftable${m.named.of > 1 ? 's' : ''} in PDBs` : '';
+    const title = t && t.doc ? ` title="${esc(t.doc)}"` : named ? ` title="${esc(named)}"` : '';
     return `<tr class="${own ? 'own' : 'inh'}"${anchor}${title}><td>${m.offset / 8}</td><td>${hex(m.offset)}</td><td>${hex(m.offset / 2)}</td>`
       + (dispids ? `<td class="d">${t ? dispidText(t.dispid) : ''}</td>` : '')
-      + `<td class="m">${esc(m.name)}</td><td class="sig">${sig}</td><td>${own ? '' : nameLink(m.from, e)}</td></tr>`;
+      + `<td class="m">${m.name ? esc(m.name) : '<span class="un">unnamed</span>'}</td><td class="sig">${sig}</td><td>${own ? '' : nameLink(m.from, e)}</td></tr>`;
   }).join('');
-  return `<h3>Vtable</h3><table class="vt"><thead><tr><th>Slot</th><th>x64</th><th>x86</th>${dispids ? '<th>DISPID</th>' : ''}<th>Method</th><th>Signature</th><th>From</th></tr></thead><tbody>${rows}</tbody></table>`;
+  const note = e.vtable_from === 'proxy'
+    ? '<p class="note">Reconstructed from the proxy/stub. Method names come from PDB symbols (vftables of implementing classes, <code>[call_as]</code> proxies) where those exist; parameter types are the implementation\'s C++ types for such methods, and NDR wire types otherwise.</p>' : '';
+  return `<h3>Vtable</h3>${note}<table class="vt"><thead><tr><th>Slot</th><th>x64</th><th>x86</th>${dispids ? '<th>DISPID</th>' : ''}<th>Method</th><th>Signature</th><th>From</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 
 // Type library member tables.
@@ -227,6 +233,7 @@ const REG_LABELS = {
   exes: 'Executables', dll: 'DllPath', activation: 'ActivationType', trust: 'TrustLevel', server: 'Server', exe: 'ExePath',
 };
 const ACT_LABELS = { ...REG_LABELS, threading: 'Threading' };
+const PROXY_LABELS = { file: 'File', idl: 'IDL', methods: 'Methods' };
 const FULL_GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 function regValue(v, e) {
   if (Array.isArray(v)) return v.map(x => regValue(x, e)).join('<br>');
@@ -293,7 +300,8 @@ function entityBody(e) {
   h += renderTypelib(e);
   h += list('Implemented by', e.implemented_by, e);
   h += renderVtable(e) + renderDispatch(e) + renderMembers(e);
-  h += renderRegistry(e, e.registry, 'Registry', REG_LABELS) + renderRegistry(e, e.activation, 'Activation', ACT_LABELS);
+  h += renderRegistry(e, e.registry, 'Registry', REG_LABELS) + renderRegistry(e, e.activation, 'Activation', ACT_LABELS)
+    + renderRegistry(e, e.proxy, 'Proxy/stub', PROXY_LABELS);
   if (e.proxy_for && e.proxy_for.length) {
     const more = e.proxy_for_count > e.proxy_for.length ? ` (first ${e.proxy_for.length})` : '';
     h += `<h4>Proxy/stub for ${e.proxy_for_count} interface${e.proxy_for_count === 1 ? '' : 's'}${more}</h4><ul class="cols">${e.proxy_for.map(g => `<li>${regValue(g, e)}</li>`).join('')}</ul>`;
@@ -314,7 +322,7 @@ function renderSingle(e) {
 function renderGuidPage(g, es) {
   if (es.length === 1) return renderSingle(es[0]);
   document.title = `{${g}} — commie`;
-  const isRich = e => e.vtable || e.winrt || e.dispatch || e.members || e.implements || e.types || e.alias_of || e.doc || e.registry || e.activation || e.proxy_for;
+  const isRich = e => e.vtable || e.winrt || e.dispatch || e.members || e.implements || e.types || e.alias_of || e.doc || e.registry || e.activation || e.proxy_for || e.proxy;
   const rich = es.filter(isRich);
   const simple = es.filter(e => !isRich(e)).sort((a, b) => (a.pid ?? -1) - (b.pid ?? -1) || a.name.localeCompare(b.name));
   let h = `<div class="kind">${es.length} items share this GUID</div><h1 class="g">{${esc(g)}}</h1>${guidLine(g)}`;

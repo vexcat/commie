@@ -10,6 +10,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 flate2 = "1.1.11"
 hex = "0.4.3"
 msi = "0.11.1"
+msvc-demangler = "0.11.0"
 object = "0.41.1"
 pdb = "0.8.0"
 rayon = "1.12.0"

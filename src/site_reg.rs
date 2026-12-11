@@ -38,7 +38,7 @@ fn feature(f: &Feature) -> Value {
 
 /// Rows keyed by everything but bitness, so the 64- and 32-bit copies of one
 /// registration collapse into a row with `bits: [64, 32]`.
-fn rows<T: Serialize>(wr: &WinReg, regs: &[T], bits: impl Fn(&T) -> u8, comp: impl Fn(&T) -> u32) -> Vec<Value> {
+pub(crate) fn rows<T: Serialize>(wr: &WinReg, regs: &[T], bits: impl Fn(&T) -> u8, comp: impl Fn(&T) -> u32) -> Vec<Value> {
     let n_ed = wr.editions.len();
     let mut out: Vec<(Value, Vec<u8>)> = Vec::new();
     for r in regs {
