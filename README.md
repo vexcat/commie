@@ -1,0 +1,140 @@
+# commie
+
+Searchable database of Windows COM/WinRT interfaces (methods, vtable offsets) and GUIDs,
+published as compressed static assets plus a small Cloudflare Worker.
+
+## Pipeline
+
+```sh
+# 1. Windows SDK + CRT + ATL headers/libs (accepts the Microsoft SDK license)
+X="xwin --accept-license --manifest-version 18 --cache-dir vendor/xwin-cache --include-atl"
+$X download && $X unpack && $X splat --copy --output vendor/sysroot
+
+# 2. Packages from the same VS manifest that xwin does not unpack
+cargo run --release -- fetch-winmd          # WinRT .winmd -> vendor/winmd/
+cargo run --release -- fetch-netfx          # .NET Framework SDK (cor.h, metahost.h, corprof.h, .tlb) -> vendor/netfx/
+
+# 3. Extract
+cargo run --release -- sdk                  # -> out/sdk/sdk.json, out/sdk/status.json
+cargo run --release -- winmd                # -> out/winmd.json
+cargo run --release -- tlb                  # SDK + .NET SDK type libraries -> out/tlb.json
+
+# 4. Merge + write site assets
+cargo run --release -- build                # -> out/site/{data,static}
+
+# Local preview (stands in for the worker)
+python3 scripts/dev.py out/site 8787 [host]   # host defaults to 127.0.0.1
+```
+
+Requires `clang-cl`, `lld-link`, `clang++` with clang/LLVM development headers (`clang-devel`, `llvm-devel`) and `xwin`.
+
+### `sdk`: compile headers, read PDBs
+
+For every top-level header in the SDK's `um/`, `shared/` and `winrt/`, ATL's `atl*.h` (as `atl/…`)
+and the .NET Framework SDK's `Include/um` (as `netfx/…`, skipped if not fetched), a translation unit
+`#define INITGUID` + `<windows.h>` + the header is compiled once with
+`clang-cl /Z7 -fno-eliminate-unused-debug-types` and linked with `lld-link /debug` into a DLL/PDB:
+
+* the **PDB** gives classes with vtables (`LF_ONEMETHOD`/`LF_METHODLIST` introducing-virtual
+  entries; x64 offsets, x86 is `offset / 2`) and each one's defining header (`LF_UDT_SRC_LINE`);
+* the **DLL** gives the values of `DEFINE_GUID` / `DEFINE_PROPERTYKEY` constants, read at each
+  data symbol's section:offset;
+* the **`commie-uuids` clang plugin** (`plugin/commie_uuids.cpp`, built against the installed
+  clang at the start of each run) lists every record declared with `__declspec(uuid(…))`: IIDs,
+  coclasses (`class DECLSPEC_UUID(…) X;`, kept as `coclass`) and ksmedia-style named GUIDs
+  (`DEFINE_GUIDSTRUCT`, a uuid'd `struct`, kept as `guid`). It runs alongside code generation and
+  prints names the way clang's CodeView emitter does, so they match the PDB.
+
+The ~360 WinRT namespace headers (`winrt/Windows.*.h`) are compiled as **one batch**: each pulls in
+~100 other namespace headers, so one at a time they cost thousands of CPU-seconds; together, ~20 s.
+A batch that fails is split in half until every part compiles (`--no-batch` disables it).
+
+A type's identity is (IID, name) when it has an IID, otherwise its name; WinRT `ABI::` types are
+always keyed by name. So unrelated interfaces that share a name (`IResourceManager` in strmif.h and
+TxDtc.h, ADO's current and backcompat headers) are all kept, while the same interface seen by many
+units is one type. Each type is taken from the unit containing its defining header, else from the
+first unit that saw it. Bases are recorded with the IID they have in that translation unit
+(`base_guids`), so vtables and links resolve to the right one; `sdk.json`'s `uuids` is a list of
+`{name, guid, tag}` and may repeat a name. The plugin names records as CodeView does: scoped only by
+enclosing namespaces/records, so a declaration inside `extern "C" {}` is global even when a header
+was included inside a namespace (CDOSys.h includes ocidl.h inside `namespace CDO`).
+
+Headers that don't compile with the plain prelude are retried with others, in order: without
+`INITGUID` (GUID redefinitions); with common prerequisites (winsock2, ole2, ks/ksmedia, d3d9, lm, …);
+plus ATL (`atlbase.h`/`atlcom.h`); plus `cor.h`. Alternatives are probed syntax-only (`/Zs`).
+`status.json` records which prelude worked (tried first next run) and, for failures, a hash of the
+header and preludes: an unchanged failure only retries the plain prelude. Failures are listed in
+`status.json`; per-unit times and a phase breakdown in `timings.json`.
+
+The preludes are precompiled (`/Yc`, with `-fpch-debuginfo` so the PCH object, linked into every DLL,
+carries their debug types). Headers inside a prelude's own include closure compile against the inline
+prelude instead: against the PCH their TU would be empty. Thread-safe statics are disabled
+(`/Zc:threadSafeInit-`): their TLS references can't be linked without a CRT.
+
+Options: `--filter <substr>`, `--sample N` (every Nth header, for timing), `--keep` (work files),
+`--no-pch`, `--no-batch`.
+
+### `winmd`
+
+Reads `UnionMetadata/Windows.winmd`: interfaces and delegates (IID from `GuidAttribute`, slots
+starting after IInspectable/IUnknown, parameter names), plus runtime classes (default, static and
+factory interfaces). When building, a non-generic WinRT interface is merged with its
+`ABI::…` header type by IID.
+
+### `tlb`
+
+Reads MSFT-format type libraries: `.tlb`/`.olb` files and `TYPELIB` resources in PE files
+(`.dll`/`.ocx`/`.exe`; the .NET SDK's x64 `.tlb` files are PE files of this kind). Takes any
+files or directories as arguments; by default the SDK's `lib/um/x86_64` and the .NET SDK's
+`Lib/um/x64`. Symlinks are skipped, so the lowercase aliases the SDK splat creates aren't read
+twice. Old SLTG-format libraries are reported, not read. References into other libraries
+(IDispatch from stdole2, ...) are resolved across all the libraries read in the same run.
+Vtable offsets are converted to x64 from each library's pointer size (stdole2 in the x64 lib dir
+is a win32 library).
+
+What a type library adds when building:
+
+* A `typelib` page per LIBID, listing its types (a LIBID read from several files, like MSMQ's
+  three versions, is one page listing each file and version).
+* Header types with the same GUID are annotated rather than duplicated. Vtable rows get
+  parameter names and attributes (`[out, retval]`), member IDs, and help strings. Rows are
+  matched by offset and case-insensitive name, because a library can carry an older version of
+  an interface (stdole2's IFont) or spell a name differently (`get_url`). The DISPID column
+  shows only on IDispatch-derived interfaces. Dispinterfaces get a dispatch member table.
+  Coclasses get their interface list with `[default]`/`[source]`, and interfaces get the
+  coclasses that implement them. A library name that differs from the header's (stdole's
+  `Font` is ocidl.h's `IFontDisp`) becomes an alias.
+* Types found only in a type library (Rdcentraldb, workspace, ICorSvc*, enums, ...) become
+  entities. Their vtable is the base's vtable plus their own methods. As with headers, only
+  types with a GUID get a page.
+
+## Site data (`out/site/data`, all `*.json.gz` except `meta.json`)
+
+| Path | Contents |
+|---|---|
+| `meta.json` | counts, `batch_starts`, `catalog_chunk` |
+| `e/<n>` | entity batches (~256 KiB uncompressed); entity `id` is in batch *n* where `batch_starts[n] <= id` |
+| `c/<n>` | name catalog `[name, kind, url]`, ordered by (length, name); `catalog_chunk` rows per file |
+| `t/<hex>` | trigram → delta-encoded name ids; file = hex of the trigram's first two UTF-8 chars |
+| `g/<xx>` | GUID → entity ids; `xx` = first two hex digits of the GUID string |
+| `n/<xx>` | lowercase exact name/alias → entity ids (backs `/winrt/` and short queries); `xx` = FNV-1a(name) & 0xff |
+
+The client (`web/app.js`) decompresses with `DecompressionStream('gzip')`, so assets are served
+as-is.
+
+Routes:
+
+* `/g/<guid>`: the canonical page for anything with a GUID. When several entities share a GUID
+  (e.g. a property-key format ID), all of them are shown.
+* `/winrt/<name>`: WinRT types without a GUID (runtime classes are identified by name). A WinRT
+  type that has a GUID redirects to `/g/`.
+* `/?q=`: search. Method hits link to `/g/<guid>#m-<Method>`.
+
+Entity ids are internal to a build and never appear in URLs. GUID-less non-WinRT types (plain C++
+classes, IID-less interfaces) get no page; their methods appear in derived interfaces' vtables.
+Catalog rows are `[name, kind, url]`, and each entity's `links` maps referenced names to URLs.
+
+## Deploy
+
+`wrangler deploy` with `wrangler.toml`: the worker serves the HTML shell for page routes and
+passes `/data/*` and `/static/*` through to the assets binding.

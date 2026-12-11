@@ -1,0 +1,36 @@
+:root { --fg:#1d1f23; --bg:#fbfbfa; --mut:#6b6f76; --line:#e3e3e0; --acc:#2856c7; --own:#ffffff; --inh:#f3f3f1; }
+@media (prefers-color-scheme: dark) {
+  :root { --fg:#e4e4e2; --bg:#16171a; --mut:#9a9da3; --line:#2c2e33; --acc:#8fb0ff; --own:#1c1d21; --inh:#191a1d; }
+}
+* { box-sizing: border-box; }
+body { margin:0; font:15px/1.5 system-ui, sans-serif; color:var(--fg); background:var(--bg); }
+header { display:flex; gap:1rem; align-items:center; padding:.75rem 1.25rem; border-bottom:1px solid var(--line); position:sticky; top:0; background:var(--bg); }
+header a.home { font-weight:700; color:var(--fg); text-decoration:none; }
+#q { flex:1; max-width:44rem; font:inherit; padding:.45rem .7rem; border:1px solid var(--line); border-radius:6px; background:var(--own); color:var(--fg); }
+main { padding:1rem 1.25rem 3rem; max-width:80rem; }
+a { color:var(--acc); }
+code, .vt, .sig { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size:13px; }
+h1 { margin:.1rem 0 .5rem; font-size:1.6rem; word-break:break-all; }
+.kind, .k { color:var(--mut); font-size:12px; text-transform:uppercase; letter-spacing:.04em; }
+.guid code { font-size:15px; user-select:all; }
+button { font:inherit; font-size:12px; border:1px solid var(--line); background:var(--own); color:var(--fg); border-radius:4px; cursor:pointer; }
+.vt { border-collapse:collapse; width:100%; }
+.vt th, .vt td { text-align:left; padding:.25rem .6rem; border-bottom:1px solid var(--line); vertical-align:top; }
+.vt td:nth-child(-n+3) { color:var(--mut); white-space:nowrap; }
+.vt tr.own { background:var(--own); }
+.vt tr.inh { background:var(--inh); color:var(--mut); }
+.vt .m { font-weight:600; }
+.sig i { color:var(--mut); }
+.results { list-style:none; padding:0; }
+.results li { padding:.2rem 0; }
+.err { color:#c0392b; }
+.sources { color:var(--mut); font-size:13px; margin-top:2rem; }
+.ent { border-top:1px solid var(--line); margin-top:1.5rem; padding-top:.5rem; }
+h1.g { font-family: ui-monospace, Consolas, monospace; font-size:1.3rem; }
+.vt tr.hit { outline:2px solid var(--acc); }
+.at { color:var(--mut); font-size:12px; }
+.hx { color:var(--mut); }
+.doc { font-style:italic; }
+.vt td.d { color:var(--mut); white-space:nowrap; }
+.vt.mem td:nth-child(-n+3) { color:inherit; white-space:normal; }
+.vt.dsp td:nth-child(3) { color:inherit; }

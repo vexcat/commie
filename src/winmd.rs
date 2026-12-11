@@ -1,0 +1,244 @@
+//! Extract WinRT interfaces, delegates and runtime classes from a .winmd (ECMA-335) file.
+
+use anyhow::{Result, anyhow};
+use serde::Serialize;
+use std::path::Path;
+use windows_metadata::reader::{HasAttributes, Index, TypeCategory, TypeDef};
+use windows_metadata::{Type, TypeName, Value};
+
+#[derive(Serialize)]
+pub struct WinmdOut {
+    pub interfaces: Vec<WInterface>,
+    pub classes: Vec<WClass>,
+}
+
+#[derive(Serialize)]
+pub struct WInterface {
+    pub name: String,
+    pub delegate: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub generic_params: Vec<String>,
+    pub iid: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub requires: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclusive_to: Option<String>,
+    pub methods: Vec<WMethod>,
+}
+
+#[derive(Serialize)]
+pub struct WMethod {
+    /// ABI (vtable) name: the `OverloadAttribute` name when present.
+    pub name: String,
+    /// Projected name when it differs from the ABI name (overloads).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projected: Option<String>,
+    /// x64 vtable byte offset.
+    pub offset: u32,
+    pub ret: String,
+    pub params: Vec<WParam>,
+}
+
+#[derive(Serialize)]
+pub struct WParam {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub out: bool,
+}
+
+#[derive(Serialize)]
+pub struct WClass {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extends: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_interface: Option<String>,
+    pub interfaces: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub statics: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub factories: Vec<String>,
+    pub activatable: bool,
+}
+
+pub fn fmt_name(t: &TypeName) -> String {
+    let mut s = if t.namespace.is_empty() { t.name.clone() } else { format!("{}.{}", t.namespace, t.name) };
+    if !t.generics.is_empty() {
+        let base = windows_metadata::trim_tick(&s).to_string();
+        s = format!("{base}<{}>", t.generics.iter().map(fmt_ty).collect::<Vec<_>>().join(", "));
+    }
+    s
+}
+
+pub fn fmt_ty(t: &Type) -> String {
+    match t {
+        Type::Void => "void".into(),
+        Type::Bool => "Boolean".into(),
+        Type::Char => "Char16".into(),
+        Type::I8 => "Int8".into(),
+        Type::U8 => "UInt8".into(),
+        Type::I16 => "Int16".into(),
+        Type::U16 => "UInt16".into(),
+        Type::I32 => "Int32".into(),
+        Type::U32 => "UInt32".into(),
+        Type::I64 => "Int64".into(),
+        Type::U64 => "UInt64".into(),
+        Type::F32 => "Single".into(),
+        Type::F64 => "Double".into(),
+        Type::ISize => "IntPtr".into(),
+        Type::USize => "UIntPtr".into(),
+        Type::String => "String".into(),
+        Type::Object => "Object".into(),
+        Type::ClassName(n) | Type::ValueName(n) => {
+            if n.namespace == "System" && n.name == "Guid" {
+                "Guid".into()
+            } else {
+                fmt_name(n)
+            }
+        }
+        Type::Array(e) => format!("{}[]", fmt_ty(e)),
+        Type::Generic(n, _) => n.clone(),
+        Type::RefMut(e) => format!("{}&", fmt_ty(e)),
+        Type::RefConst(e) => format!("const {}&", fmt_ty(e)),
+        Type::PtrMut(e, n) | Type::PtrConst(e, n) => format!("{}{}", fmt_ty(e), "*".repeat(*n)),
+        Type::Ptr64(e, _) => format!("{}*", fmt_ty(e)),
+        Type::ArrayFixed(e, n) => format!("{}[{n}]", fmt_ty(e)),
+        Type::FnPtr(_) => "fnptr".into(),
+    }
+}
+
+fn guid_attr(td: &TypeDef) -> Option<String> {
+    let a = td.find_attribute("GuidAttribute")?;
+    let v = a.value();
+    let n: Vec<u64> = v
+        .iter()
+        .map(|(_, v)| match v {
+            Value::U32(x) => *x as u64,
+            Value::U16(x) => *x as u64,
+            Value::U8(x) => *x as u64,
+            _ => 0,
+        })
+        .collect();
+    if n.len() != 11 {
+        return None;
+    }
+    Some(format!(
+        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7], n[8], n[9], n[10]
+    ))
+}
+
+fn type_attr_values(td: &TypeDef, attr: &str) -> Vec<String> {
+    td.attributes()
+        .filter(|a| a.name() == attr)
+        .flat_map(|a| {
+            a.value().into_iter().filter_map(|(_, v)| match v {
+                Value::TypeName(t) => Some(fmt_name(&t)),
+                _ => None,
+            })
+        })
+        .collect()
+}
+
+fn full(td: &TypeDef) -> String {
+    format!("{}.{}", td.namespace(), td.name())
+}
+
+pub fn extract(path: &Path) -> Result<WinmdOut> {
+    let index = Index::read(path).ok_or_else(|| anyhow!("cannot read {}", path.display()))?;
+    let mut out = WinmdOut { interfaces: vec![], classes: vec![] };
+    for td in index.types() {
+        if td.namespace().is_empty() {
+            continue;
+        }
+        match td.category() {
+            cat @ (TypeCategory::Interface | TypeCategory::Delegate) => {
+                let delegate = cat == TypeCategory::Delegate;
+                let gp: Vec<String> = td.generic_params().map(|g| g.name().to_string()).collect();
+                let generics: Vec<Type> = gp.iter().enumerate().map(|(i, n)| Type::Generic(n.clone(), i as u16)).collect();
+                // IInspectable = 6 slots; delegates derive from IUnknown = 3 slots.
+                let first = if delegate { 3 } else { 6 };
+                let mut methods = Vec::new();
+                for m in td.methods() {
+                    if delegate && m.name() != "Invoke" {
+                        continue; // .ctor
+                    }
+                    let sig = m.signature(&generics);
+                    let names: Vec<_> = m.params().filter(|p| p.sequence() > 0).map(|p| (p.name().to_string(), p.flags())).collect();
+                    let params = sig
+                        .types
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| {
+                            let (name, flags) = names.get(i).cloned().unwrap_or_default();
+                            let out = format!("{flags:?}").contains("Out");
+                            WParam { name, ty: fmt_ty(t), out }
+                        })
+                        .collect();
+                    let overload = m.find_attribute("OverloadAttribute").and_then(|a| {
+                        a.value().into_iter().find_map(|(_, v)| match v {
+                            Value::Utf8(s) | Value::Utf16(s) => Some(s),
+                            _ => None,
+                        })
+                    });
+                    let (name, projected) = match overload {
+                        Some(o) if o != m.name() => (o, Some(m.name().to_string())),
+                        _ => (m.name().to_string(), None),
+                    };
+                    methods.push(WMethod {
+                        name,
+                        projected,
+                        offset: (first + methods.len() as u32) * 8,
+                        ret: fmt_ty(&sig.return_type),
+                        params,
+                    });
+                }
+                let requires = if delegate {
+                    vec![]
+                } else {
+                    td.interface_impls().map(|i| fmt_ty(&i.interface(&generics))).collect()
+                };
+                out.interfaces.push(WInterface {
+                    name: full(&td),
+                    delegate,
+                    generic_params: gp,
+                    iid: guid_attr(&td),
+                    requires,
+                    exclusive_to: type_attr_values(&td, "ExclusiveToAttribute").into_iter().next(),
+                    methods,
+                });
+            }
+            TypeCategory::Class => {
+                let ext = td.extends().map(|e| format!("{}.{}", e.namespace(), e.name()));
+                let mut default_interface = None;
+                let mut interfaces = Vec::new();
+                for i in td.interface_impls() {
+                    let n = fmt_ty(&i.interface(&[]));
+                    if i.has_attribute("DefaultAttribute") {
+                        default_interface = Some(n.clone());
+                    }
+                    interfaces.push(n);
+                }
+                let activatable_attrs: Vec<_> = td.attributes().filter(|a| a.name() == "ActivatableAttribute").collect();
+                out.classes.push(WClass {
+                    name: full(&td),
+                    extends: ext.filter(|e| e != "System.Object" && e != "System.Attribute"),
+                    default_interface,
+                    interfaces,
+                    statics: type_attr_values(&td, "StaticAttribute"),
+                    factories: type_attr_values(&td, "ActivatableAttribute")
+                        .into_iter()
+                        .chain(type_attr_values(&td, "ComposableAttribute"))
+                        .collect(),
+                    activatable: !activatable_attrs.is_empty(),
+                });
+            }
+            _ => {}
+        }
+    }
+    out.interfaces.sort_by(|a, b| a.name.cmp(&b.name));
+    out.classes.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}

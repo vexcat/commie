@@ -1,0 +1,8 @@
+name = "commie"
+main = "worker/index.js"
+compatibility_date = "2026-12-01"
+
+[assets]
+directory = "out/site"
+binding = "ASSETS"
+run_worker_first = true

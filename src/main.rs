@@ -1,0 +1,118 @@
+mod fetch;
+mod model;
+mod pdbread;
+mod sdk;
+mod site;
+mod site_tlb;
+mod tlb;
+mod winmd;
+
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(about = "COM interface / GUID database pipeline")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Download and extract WinRT metadata (.winmd) MSIs listed in the xwin VS manifest.
+    FetchWinmd {
+        /// xwin cache dir (contains dl/*.vsman)
+        #[arg(long, default_value = "vendor/xwin-cache")]
+        cache: PathBuf,
+        #[arg(long, default_value = "vendor/winmd")]
+        out: PathBuf,
+    },
+    /// Fetch .NET Framework SDK headers (cor.h, metahost.h, ...) from the VS manifest.
+    FetchNetfx {
+        #[arg(long, default_value = "vendor/xwin-cache")]
+        cache: PathBuf,
+        #[arg(long, default_value = "vendor/netfx")]
+        out: PathBuf,
+    },
+    /// Compile SDK headers and extract vtable types, uuids and GUID constants.
+    Sdk {
+        #[arg(long, default_value = "vendor/sysroot")]
+        sysroot: PathBuf,
+        #[arg(long, default_value = "out/sdk")]
+        out: PathBuf,
+        /// Keep .obj/.pdb/.dll work files.
+        #[arg(long)]
+        keep: bool,
+        /// Only headers whose path contains this (case-insensitive).
+        #[arg(long)]
+        filter: Option<String>,
+        /// Fetched .NET Framework SDK (from fetch-netfx); skipped if absent.
+        #[arg(long, default_value = "vendor/netfx")]
+        netfx: PathBuf,
+        /// Keep only every Nth header (quick timing runs).
+        #[arg(long)]
+        sample: Option<usize>,
+        /// Don't precompile the preludes (slower; for checking PCH doesn't change results).
+        #[arg(long)]
+        no_pch: bool,
+        /// Compile WinRT namespace headers one by one instead of as a batch.
+        #[arg(long)]
+        no_batch: bool,
+    },
+    /// Extract WinRT interfaces/classes from a .winmd file.
+    Winmd {
+        #[arg(long, default_value = "vendor/winmd/Windows Kits/10/UnionMetadata/10.0.28000.0/Windows.winmd")]
+        input: PathBuf,
+        #[arg(long, default_value = "out/winmd.json")]
+        out: PathBuf,
+    },
+    /// Read type libraries (.tlb/.olb, and TYPELIB resources in .dll/.ocx/.exe) under the inputs.
+    Tlb {
+        #[arg(default_values = ["vendor/sysroot/sdk/lib/um/x86_64", "vendor/netfx/Program Files/Windows Kits/NETFXSDK/4.8.1/Lib/um/x64"])]
+        inputs: Vec<PathBuf>,
+        #[arg(long, default_value = "out/tlb.json")]
+        out: PathBuf,
+    },
+    /// Merge extractor outputs and write compressed site data.
+    Build {
+        #[arg(long, default_value = "out/sdk/sdk.json")]
+        sdk: PathBuf,
+        #[arg(long, default_value = "out/winmd.json")]
+        winmd: PathBuf,
+        #[arg(long, default_value = "out/tlb.json")]
+        tlb: PathBuf,
+        #[arg(long, default_value = "out/site")]
+        out: PathBuf,
+        #[arg(long, default_value = "web")]
+        web: PathBuf,
+        #[arg(long, default_value = "vendor/sysroot/sdk/include")]
+        include: PathBuf,
+        #[arg(long, default_value = "10.0.28000")]
+        sdk_version: String,
+    },
+}
+
+fn main() -> anyhow::Result<()> {
+    match Cli::parse().cmd {
+        Cmd::FetchWinmd { cache, out } => fetch::fetch_winmd(&cache, &out),
+        Cmd::FetchNetfx { cache, out } => fetch::fetch_netfx(&cache, &out),
+        Cmd::Tlb { inputs, out } => tlb::run(&inputs, &out),
+        Cmd::Winmd { input, out } => {
+            let w = winmd::extract(&input)?;
+            eprintln!("{} interfaces/delegates, {} classes", w.interfaces.len(), w.classes.len());
+            std::fs::create_dir_all(out.parent().unwrap())?;
+            std::fs::write(&out, serde_json::to_vec(&w)?)?;
+            Ok(())
+        }
+        Cmd::Build { sdk, winmd, tlb, out, web, include, sdk_version } => {
+            site::build(&site::Cfg { sdk: &sdk, winmd: &winmd, tlb: &tlb, out: &out, web: &web, include: &include, sdk_version })
+        }
+        Cmd::Sdk { sysroot, out, keep, filter, netfx, sample, no_pch, no_batch } => {
+            let netfx = sdk::find_netfx(&netfx);
+            if netfx.is_none() {
+                eprintln!("no .NET Framework SDK under vendor/netfx; run fetch-netfx to include it");
+            }
+            sdk::run(&sdk::Cfg { sysroot, out, keep, filter, netfx, sample, pch: !no_pch, batch: !no_batch })
+        }
+    }
+}
