@@ -28,7 +28,7 @@ python3 scripts/dev.py out/site 8787 [host]   # host defaults to 127.0.0.1
 
 Requires `clang-cl`, `lld-link`, `clang++` with clang/LLVM development headers (`clang-devel`, `llvm-devel`) and `xwin`.
 
-Windows corpus (input for proxy/stub and binary work; not used by `build` yet):
+Windows corpus (registrations now; proxy/stub and binary work next):
 
 ```sh
 # wimlib, built locally (no root needed)
@@ -36,6 +36,7 @@ curl -LO https://wimlib.net/downloads/wimlib-1.14.4.tar.gz && tar xzf wimlib-1.1
 (cd wimlib-1.14.4 && ./configure --prefix=$PWD/../vendor/tools --without-fuse --without-ntfs-3g && make -j && make install)
 
 cargo run --release -- win-extract --iso Windows11.iso --lof LOF.iso --out vendor/windows/<build>
+cargo run --release -- win-reg --corpus vendor/windows/<build>   # -> out/winreg.json (used by build)
 ```
 
 Also requires `7z`, `wine` and `x86_64-w64-mingw32-gcc`.
@@ -140,6 +141,42 @@ resource and is extracted once. Most manifests are DCM-compressed: `DCM\x01` fol
 delta against a dictionary in `wcp.dll` (resource type 0x266, id 1). `tools/dcmdec.c` is built with
 mingw and decodes them in place under Wine (prefix `vendor/tools/wineprefix`). It uses
 `wcp.dll` and `UpdateCompression.dll` from the image's newest servicing stack.
+
+### `win-reg`
+
+Reads COM and WinRT registrations from the corpus's component manifests and writes them to
+`out/winreg.json`. Only the newest version of each component (name, arch, language) counts.
+
+* **Registrations read:** the Classes keys `CLSID`, `Interface`, `TypeLib` and `AppID`, under
+  `HKEY_CLASSES_ROOT` or `HKLM\SOFTWARE\Classes`, plus the WinRT `ActivatableClassId` and `Server`
+  keys.
+* **32-bit view:** registrations from wow64/x86 components, or under `WOW6432Node`, are the
+  32-bit view. Paths in them resolve to SysWOW64 / `(x86)` folders.
+* **Variables:** `$(runtime.*)` variables become the usual `%SystemRoot%`-style paths.
+* **Server files:** server and type library paths map to the components that ship a file there
+  (`files`).
+* **Features:** each component is labelled with the optional features (`<selectable>` package
+  updates) or capabilities (Features on Demand) that contain it, by walking package → update →
+  package/component → deployment dependencies.
+  * A component also reachable without going through a feature counts as base.
+  * Rollup and language packs are ignored for this, because they restate everything.
+  * A component in more than three features gets their lowest common parent feature instead
+    (IIS's shared bits → "Internet Information Services").
+
+What `build` does with it:
+
+* Interfaces, coclasses and type libraries with the same GUID get a **Registry** table. It has
+  one row per distinct registration, with its 64/32-bit views, values, and component, plus
+  features and editions when not in every edition.
+* WinRT runtime classes get an **Activation** table, matched by name.
+* GUIDs in rows (proxy/stub CLSIDs, type libraries, AppIDs) link to their pages and show the
+  target's name.
+* A proxy/stub class lists the interfaces it serves (first 500).
+* ProgIDs become search aliases.
+* Registered objects with no other source become entities named after their registry default
+  value, with `appid` as a new kind. A class named like the interface sharing its GUID becomes
+  "`<name>` proxy/stub", or "`<name>` class" if it isn't a proxy/stub.
+* The WOW64 capability isn't shown as a feature, since the 32-bit view implies it.
 
 ## Site data (`out/site/data`, all `*.json.gz` except `meta.json`)
 

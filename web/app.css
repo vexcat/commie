@@ -34,3 +34,8 @@ h1.g { font-family: ui-monospace, Consolas, monospace; font-size:1.3rem; }
 .vt td.d { color:var(--mut); white-space:nowrap; }
 .vt.mem td:nth-child(-n+3) { color:inherit; white-space:normal; }
 .vt.dsp td:nth-child(3) { color:inherit; }
+.vt.reg td:nth-child(-n+3) { color:inherit; white-space:normal; }
+.vt.reg td.b { color:var(--mut); white-space:nowrap; }
+.vt.reg td.rv div { margin:.05rem 0; }
+.vt.reg td.rc { font-size:13px; }
+ul.cols { columns: 2 28rem; }

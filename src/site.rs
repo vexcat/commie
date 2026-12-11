@@ -23,6 +23,8 @@ pub struct Cfg<'a> {
     pub winmd: &'a Path,
     /// Type library extract (`commie tlb`); skipped if missing.
     pub tlb: &'a Path,
+    /// Windows registrations (`commie win-reg`); skipped if missing.
+    pub winreg: &'a Path,
     pub out: &'a Path,
     pub web: &'a Path,
     /// SDK include dir, scanned for A/W name macros.
@@ -442,6 +444,14 @@ pub fn build(cfg: &Cfg) -> Result<()> {
         eprintln!("no {}; run `commie tlb` to include type libraries", cfg.tlb.display());
     }
 
+    // ---- Windows registrations
+    if cfg.winreg.exists() {
+        let wr: crate::winreg::WinReg = serde_json::from_slice(&fs::read(cfg.winreg)?).with_context(|| cfg.winreg.display().to_string())?;
+        crate::site_reg::merge(&wr, &mut ents, &mut by_guid, &mut by_name);
+    } else {
+        eprintln!("no {}; run `commie win-reg` to include Windows registrations", cfg.winreg.display());
+    }
+
     // ---- Named GUID constants: alias onto a matching entity, else their own entity.
     for g in &sdk.guids {
         // Interfaces declared without MIDL_INTERFACE/uuid (cor.h's IMetaDataImport, ...)
@@ -498,8 +508,9 @@ fn kind_order(k: &str) -> u8 {
         "coclass" => 2,
         "dispinterface" => 3,
         "typelib" => 4,
-        "vclass" => 5,
-        _ => 6,
+        "appid" => 5,
+        "vclass" => 6,
+        _ => 7,
     }
 }
 
@@ -618,6 +629,37 @@ fn type_refs(s: &str) -> Vec<(String, String)> {
     out
 }
 
+/// GUID-valued strings in `registry` rows (proxy/stub CLSIDs, type libraries, AppIDs, ...), with
+/// the entity kind the field refers to: a proxy/stub CLSID often equals an IID from the same IDL.
+fn registry_guids(body: &serde_json::Map<String, Value>) -> Vec<(String, &'static str)> {
+    let mut out = Vec::new();
+    for row in body.get("registry").and_then(|r| r.as_array()).into_iter().flatten() {
+        let Some(m) = row.as_object() else { continue };
+        for (k, v) in m {
+            let kind = match k.as_str() {
+                "proxy_stub" | "proxy_stub16" | "treat_as" => "coclass",
+                "typelib" => "typelib",
+                "appid" => "appid",
+                "base" | "async_iid" | "sync_iid" => "interface",
+                _ => "",
+            };
+            let vals: Vec<&Value> = match v {
+                Value::Array(a) => a.iter().collect(),
+                v => vec![v],
+            };
+            for g in vals.into_iter().filter_map(|v| v.as_str()).filter_map(crate::winreg::guid) {
+                out.push((g, kind));
+            }
+        }
+    }
+    for g in body.get("proxy_for").and_then(|p| p.as_array()).into_iter().flatten().filter_map(|v| v.as_str()) {
+        out.push((g.to_string(), "interface"));
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
 fn is_winrt(e: &Entity) -> bool {
     e.kind == "runtimeclass" || e.body.contains_key("winrt")
 }
@@ -711,6 +753,16 @@ fn write_site(cfg: &Cfg, mut ents: Vec<Entity>) -> Result<()> {
         })
     };
     let resolve = |n: &str| resolve_from(n, None);
+    // GUID -> first entity with it (entities are in kind order), for GUIDs
+    // named in registry rows.
+    let mut guid_first: HashMap<&str, usize> = HashMap::new();
+    let mut guid_kind: HashMap<(&str, &str), usize> = HashMap::new();
+    for (i, e) in ents.iter().enumerate() {
+        if let Some(g) = &e.guid {
+            guid_first.entry(g.as_str()).or_insert(i);
+            guid_kind.entry((g.as_str(), e.kind)).or_insert(i);
+        }
+    }
     // Runtime classes listed on their default interface's page.
     let mut default_for: HashMap<usize, Vec<String>> = HashMap::new();
     for e in &ents {
@@ -757,6 +809,20 @@ fn write_site(cfg: &Cfg, mut ents: Vec<Entity>) -> Result<()> {
                     }
                 }
             }
+        }
+        // GUIDs in registry rows link by GUID; `gnames` gives the target's name.
+        let mut gnames: BTreeMap<String, &str> = BTreeMap::new();
+        for (g, kind) in registry_guids(&e.body) {
+            if Some(&g) == e.guid.as_ref() {
+                continue;
+            }
+            if let Some(&j) = guid_kind.get(&(g.as_str(), kind)).or_else(|| guid_first.get(g.as_str())) {
+                links.insert(g.clone(), hrefs[j].as_str());
+                gnames.insert(g, ents[j].name.as_str());
+            }
+        }
+        if !gnames.is_empty() {
+            m.insert("gnames".into(), json!(gnames));
         }
         if !links.is_empty() {
             m.insert("links".into(), json!(links));

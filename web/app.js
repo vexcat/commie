@@ -216,6 +216,52 @@ function renderTypelib(e) {
   return h;
 }
 
+// Windows registrations (commie win-reg): one row per distinct registration.
+const REG_LABELS = {
+  name: 'Name', proxy_stub: 'ProxyStubClsid32', proxy_stub16: 'ProxyStubClsid', num_methods: 'NumMethods',
+  typelib: 'TypeLib', typelib_version: 'TypeLib version', base: 'BaseInterface', async_iid: 'AsynchronousInterface',
+  sync_iid: 'SynchronousInterface', inproc: 'InprocServer32', threading: 'ThreadingModel', local: 'LocalServer32',
+  handler: 'InprocHandler32', progid: 'ProgID', vi_progid: 'VersionIndependentProgID', appid: 'AppID', treat_as: 'TreatAs',
+  categories: 'Implemented Categories', version: 'Version', flags: 'FLAGS', helpdir: 'HELPDIR', files: 'Files',
+  local_service: 'LocalService', service_parameters: 'ServiceParameters', dll_surrogate: 'DllSurrogate', run_as: 'RunAs',
+  exes: 'Executables', dll: 'DllPath', activation: 'ActivationType', trust: 'TrustLevel', server: 'Server', exe: 'ExePath',
+};
+const ACT_LABELS = { ...REG_LABELS, threading: 'Threading' };
+const FULL_GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+function regValue(v, e) {
+  if (Array.isArray(v)) return v.map(x => regValue(x, e)).join('<br>');
+  const s = String(v);
+  if (FULL_GUID.test(s)) {
+    const g = `<code>{${esc(s.toUpperCase())}}</code>`;
+    const n = e.gnames && e.gnames[s];
+    return e.links && e.links[s] ? `<a href="${e.links[s]}">${n ? esc(n) : g}</a>${n ? ' ' + g : ''}` : g;
+  }
+  return /[\\%]/.test(s) ? `<code>${esc(s)}</code>` : esc(s);
+}
+function regComponent(r) {
+  let h = `<code>${esc(r.component)}</code>`;
+  for (const f of r.features || []) {
+    const what = f.kind === 'feature' ? 'Optional feature' : f.kind === 'capability' ? 'Capability' : 'FOD package';
+    h += `<br>${what}: ${f.display ? `${esc(f.display)} <span class="hx">(${esc(f.name)})</span>` : esc(f.name)}`;
+  }
+  if (r.fod) h += '<br><span class="hx">Feature on Demand</span>';
+  if (r.editions) h += `<br><span class="hx">Only in ${r.editions.map(esc).join(', ')}</span>`;
+  return h;
+}
+function renderRegistry(e, rows, title, labels) {
+  if (!rows || !rows.length) return '';
+  const skip = new Set(['component', 'features', 'editions', 'fod', 'bits']);
+  const body = rows.map(r => {
+    const vals = Object.keys(labels).filter(k => r[k] != null && !skip.has(k) && !(k === 'name' && r[k] === e.name)).map(k => {
+      const v = k === 'files' ? r.files.map(([lcid, plat, path]) => `${plat} ${path}${lcid !== '0' ? ` (LCID ${lcid})` : ''}`) : r[k];
+      return `<div><span class="at">${esc(labels[k])}</span> ${regValue(v, e)}</div>`;
+    }).join('');
+    return `<tr class="own">${r.bits ? `<td class="b">${r.bits.join(', ')}-bit</td>` : ''}<td class="rv">${vals}</td><td class="rc">${regComponent(r)}</td></tr>`;
+  }).join('');
+  const bits = rows.some(r => r.bits);
+  return `<h3>${title}</h3><table class="vt reg"><thead><tr>${bits ? '<th>View</th>' : ''}<th>Values</th><th>Component</th></tr></thead><tbody>${body}</tbody></table>`;
+}
+
 function list(title, items, e) {
   if (!items || !items.length) return '';
   return `<h4>${title}</h4><ul>${items.map(n => `<li>${nameLink(n, e)}</li>`).join('')}</ul>`;
@@ -247,6 +293,11 @@ function entityBody(e) {
   h += renderTypelib(e);
   h += list('Implemented by', e.implemented_by, e);
   h += renderVtable(e) + renderDispatch(e) + renderMembers(e);
+  h += renderRegistry(e, e.registry, 'Registry', REG_LABELS) + renderRegistry(e, e.activation, 'Activation', ACT_LABELS);
+  if (e.proxy_for && e.proxy_for.length) {
+    const more = e.proxy_for_count > e.proxy_for.length ? ` (first ${e.proxy_for.length})` : '';
+    h += `<h4>Proxy/stub for ${e.proxy_for_count} interface${e.proxy_for_count === 1 ? '' : 's'}${more}</h4><ul class="cols">${e.proxy_for.map(g => `<li>${regValue(g, e)}</li>`).join('')}</ul>`;
+  }
   if (e.sources && e.sources.length) h += `<p class="sources">Sources: ${e.sources.map(esc).join(', ')}</p>`;
   return h;
 }
@@ -263,7 +314,7 @@ function renderSingle(e) {
 function renderGuidPage(g, es) {
   if (es.length === 1) return renderSingle(es[0]);
   document.title = `{${g}} — commie`;
-  const isRich = e => e.vtable || e.winrt || e.dispatch || e.members || e.implements || e.types || e.alias_of || e.doc;
+  const isRich = e => e.vtable || e.winrt || e.dispatch || e.members || e.implements || e.types || e.alias_of || e.doc || e.registry || e.activation || e.proxy_for;
   const rich = es.filter(isRich);
   const simple = es.filter(e => !isRich(e)).sort((a, b) => (a.pid ?? -1) - (b.pid ?? -1) || a.name.localeCompare(b.name));
   let h = `<div class="kind">${es.length} items share this GUID</div><h1 class="g">{${esc(g)}}</h1>${guidLine(g)}`;
