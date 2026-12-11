@@ -38,6 +38,8 @@ curl -LO https://wimlib.net/downloads/wimlib-1.14.4.tar.gz && tar xzf wimlib-1.1
 cargo run --release -- win-extract --iso Windows11.iso --lof LOF.iso --out vendor/windows/<build>
 cargo run --release -- win-reg --corpus vendor/windows/<build>   # -> out/winreg.json (used by build)
 cargo run --release -- win-proxy --corpus vendor/windows/<build> # -> out/proxy.json (used by build)
+cargo run --release -- win-symbols --corpus vendor/windows/<build> # PDB publics of every x64 binary
+cargo run --release -- win-impl --corpus vendor/windows/<build>  # -> out/impl.json (used by build)
 ```
 
 Also requires `7z`, `wine` and `x86_64-w64-mingw32-gcc`.
@@ -226,6 +228,40 @@ What `build` does with it:
   * Otherwise: unnamed, with NDR types and directions.
 * A registry-only interface with a placeholder name takes the PDB's name; other differing names
   become aliases.
+
+### `win-symbols`
+
+Fetches the PDB public symbols of every x64 binary in the corpus into `vendor/symbols` (see
+`win-proxy`; `win-proxy` only fetches PDBs of binaries that hold a proxied IID). About 5,800
+PDBs; the cache keeps only their publics (under 300 MB).
+
+### `win-impl`
+
+Reads ATL classes out of the x64 binaries whose PDB publics are cached, into `out/impl.json`.
+
+* **COM maps:** `BEGIN_COM_MAP` makes the static `_ATL_INTMAP_ENTRY` array that
+  `AtlInternalQueryInterface` walks. PDBs name it
+  (`?_entries@?1??_GetEntries@CFoo@@...`), so it is read straight from the image: IID,
+  offset into the object, and kind (plain entry, aggregate, blind aggregate, tear-off, cached
+  tear-off, `COM_INTERFACE_ENTRY_FUNC` handler, break, no interface). Chained maps
+  (`COM_INTERFACE_ENTRY_CHAIN`) are expanded with their offsets rebased. A map whose rows don't
+  look like a map (IID pointers outside data, functions outside code) is dropped.
+* **CLSIDs:** `OBJECT_ENTRY_AUTO`'s `__objMap_CFoo` starts with a pointer to the CLSID.
+* **Method implementations:** ATL classes are `ATL_NO_VTABLE`, so the vftables are those of
+  `CComObject<CFoo>` (or another ATL wrapper), keyed by decorated scope. Slot 0's QueryInterface
+  adjustor thunk (`adjustor{32}`, decorated `WCA@`) gives the offset of each vftable's subobject,
+  which pairs it with the COM map entries at that offset. Each slot is named after its function.
+  A function in several slots of one vftable was folded, so it is shown as unknown.
+  * On interfaces with SDK vtables, 11,072 of 11,088 named implementing functions have the
+    slot's method name. The rest are folded functions that kept one other name.
+
+What `build` does with it:
+
+* A coclass whose CLSID an object map names gets an **ATL implementation** section: the C++
+  class, binary and component, and its COM map, with the functions implementing each
+  interface's methods. Classes with a CLSID no other source knows become coclass entities.
+* Interfaces get an **ATL implementations** table: the ATL classes whose COM maps list them
+  (first 300).
 
 ## Site data (`out/site/data`, all `*.json.gz` except `meta.json`)
 

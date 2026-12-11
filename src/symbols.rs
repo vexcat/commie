@@ -143,3 +143,16 @@ pub fn load(cache: &Path, r: &PdbRef) -> Result<Option<Publics>> {
     }
     Ok(Some(out))
 }
+
+/// Cache the publics of every x64 binary's PDB.
+pub fn fetch_all(corpus: &Path, cache: &Path) -> Result<()> {
+    let files = crate::proxy::x64_binaries(corpus)?;
+    let mut refs: Vec<PdbRef> = files.par_iter().filter_map(|f| crate::proxy::pdb_ref(&fs::read(&f.file).ok()?)).collect();
+    refs.sort();
+    refs.dedup();
+    eprintln!("{} x64 binaries, {} PDBs", files.len(), refs.len());
+    ensure(cache, &refs, false)?;
+    let missing = refs.iter().filter(|r| dir(cache, r).join("missing").exists()).count();
+    eprintln!("{} PDBs cached, {missing} not on the server", refs.len() - missing);
+    Ok(())
+}

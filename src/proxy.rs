@@ -96,21 +96,25 @@ pub struct PParam {
     pub attrs: Vec<String>,
 }
 
-struct Sec<'a> {
+pub(crate) struct Sec<'a> {
     va: u64,
     vsize: u64,
     data: &'a [u8],
-    exec: bool,
+    pub(crate) exec: bool,
 }
 
 /// Names of functions other DLLs export by ordinal only (oleaut32's BSTR_UserSize, ...),
 /// from the corpus's own copies of those DLLs.
-struct Ordinals {
+pub(crate) struct Ordinals {
     paths: HashMap<String, std::path::PathBuf>,
     cache: std::sync::Mutex<HashMap<String, std::sync::Arc<HashMap<u16, String>>>>,
 }
 
 impl Ordinals {
+    pub(crate) fn none() -> Self {
+        Ordinals { paths: HashMap::new(), cache: Default::default() }
+    }
+
     fn name(&self, dll: &str, ord: u16) -> Option<String> {
         let table = {
             let mut c = self.cache.lock().unwrap();
@@ -136,10 +140,10 @@ impl Ordinals {
     }
 }
 
-struct Image<'a> {
-    base: u64,
+pub(crate) struct Image<'a> {
+    pub(crate) base: u64,
     end: u64,
-    secs: Vec<Sec<'a>>,
+    pub(crate) secs: Vec<Sec<'a>>,
     /// Import thunk / IAT slot VA -> imported function name.
     iat: HashMap<u64, String>,
     exports: HashMap<u64, String>,
@@ -147,7 +151,7 @@ struct Image<'a> {
 }
 
 impl<'a> Image<'a> {
-    fn parse(data: &'a [u8], ords: &Ordinals, pubs: Option<&'a Publics>) -> Option<Image<'a>> {
+    pub(crate) fn parse(data: &'a [u8], ords: &Ordinals, pubs: Option<&'a Publics>) -> Option<Image<'a>> {
         let pe = PeFile64::parse(data).ok()?;
         let nt = pe.nt_headers();
         if nt.file_header().machine.get(LE) != object::pe::IMAGE_FILE_MACHINE_AMD64 {
@@ -223,10 +227,10 @@ impl<'a> Image<'a> {
         Some(img)
     }
 
-    fn sec(&self, va: u64) -> Option<&Sec<'a>> {
+    pub(crate) fn sec(&self, va: u64) -> Option<&Sec<'a>> {
         self.secs.iter().find(|s| va >= s.va && va < s.va + s.vsize)
     }
-    fn bytes(&self, va: u64, n: usize) -> Option<&'a [u8]> {
+    pub(crate) fn bytes(&self, va: u64, n: usize) -> Option<&'a [u8]> {
         let s = self.sec(va)?;
         let o = (va - s.va) as usize;
         s.data.get(o..o + n)
@@ -243,17 +247,17 @@ impl<'a> Image<'a> {
     fn u32(&self, va: u64) -> Option<u32> {
         self.bytes(va, 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()))
     }
-    fn u64(&self, va: u64) -> Option<u64> {
+    pub(crate) fn u64(&self, va: u64) -> Option<u64> {
         self.bytes(va, 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()))
     }
-    fn inside(&self, v: u64) -> bool {
+    pub(crate) fn inside(&self, v: u64) -> bool {
         v >= self.base && v < self.end
     }
     /// A non-null pointer into the image.
-    fn ptr(&self, va: u64) -> Option<u64> {
+    pub(crate) fn ptr(&self, va: u64) -> Option<u64> {
         self.u64(va).filter(|&v| self.inside(v))
     }
-    fn guid(&self, va: u64) -> Option<String> {
+    pub(crate) fn guid(&self, va: u64) -> Option<String> {
         self.bytes(va, 16).map(fmt_guid)
     }
     fn ident(&self, va: u64) -> Option<String> {
@@ -740,12 +744,17 @@ fn scan(img: &Image) -> Vec<PIface> {
 
 const EXTS: [&str; 9] = ["dll", "exe", "ocx", "cpl", "ax", "scr", "drv", "sys", "tsp"];
 
-pub fn run(corpus: &Path, out: &Path, symbols_dir: &Path, offline: bool) -> Result<()> {
-    let files: Vec<_> = winreg::current_files(corpus)?
+/// Every x64 PE file of the current components.
+pub fn x64_binaries(corpus: &Path) -> Result<Vec<winreg::CompFile>> {
+    Ok(winreg::current_files(corpus)?
         .into_iter()
         .filter(|f| f.arch == "amd64")
         .filter(|f| f.path.rsplit('.').next().is_some_and(|e| EXTS.contains(&e)))
-        .collect();
+        .collect())
+}
+
+pub fn run(corpus: &Path, out: &Path, symbols_dir: &Path, offline: bool) -> Result<()> {
+    let files = x64_binaries(corpus)?;
     eprintln!("{} x64 binaries", files.len());
     let ords = Ordinals {
         paths: files

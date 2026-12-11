@@ -1,9 +1,11 @@
+mod atl;
 mod fetch;
 mod model;
 mod pdbread;
 mod proxy;
 mod sdk;
 mod site;
+mod site_impl;
 mod site_proxy;
 mod site_reg;
 mod site_tlb;
@@ -117,6 +119,23 @@ enum Cmd {
         #[arg(long)]
         offline: bool,
     },
+    /// Cache the PDB public symbols of every x64 binary in the corpus
+    WinSymbols {
+        #[arg(long, default_value = "vendor/windows/26300")]
+        corpus: PathBuf,
+        #[arg(long, default_value = "vendor/symbols")]
+        symbols: PathBuf,
+    },
+    /// Read ATL classes (COM maps, CLSIDs, vftables) from the corpus's x64 binaries
+    WinImpl {
+        #[arg(long, default_value = "vendor/windows/26300")]
+        corpus: PathBuf,
+        #[arg(long, default_value = "out/impl.json")]
+        out: PathBuf,
+        /// PDB publics cache (filled by win-symbols / win-proxy)
+        #[arg(long, default_value = "vendor/symbols")]
+        symbols: PathBuf,
+    },
     /// Merge extractor outputs and write compressed site data.
     Build {
         #[arg(long, default_value = "out/sdk/sdk.json")]
@@ -129,6 +148,8 @@ enum Cmd {
         winreg: PathBuf,
         #[arg(long, default_value = "out/proxy.json")]
         proxy: PathBuf,
+        #[arg(long = "impl", default_value = "out/impl.json")]
+        implementations: PathBuf,
         #[arg(long, default_value = "out/site")]
         out: PathBuf,
         #[arg(long, default_value = "web")]
@@ -146,6 +167,8 @@ fn main() -> anyhow::Result<()> {
         Cmd::FetchNetfx { cache, out } => fetch::fetch_netfx(&cache, &out),
         Cmd::Tlb { inputs, out } => tlb::run(&inputs, &out),
         Cmd::WinReg { corpus, out } => winreg::run(&corpus, &out),
+        Cmd::WinImpl { corpus, out, symbols } => atl::run(&corpus, &out, &symbols),
+        Cmd::WinSymbols { corpus, symbols } => symbols::fetch_all(&corpus, &symbols),
         Cmd::WinProxy { corpus, out, symbols, offline } => proxy::run(&corpus, &out, &symbols, offline),
         Cmd::WinExtract { iso, lof, out, tools, all_files } => win::run_extract(&win::Cfg { iso, lof, out, tools, all_files }),
         Cmd::Winmd { input, out } => {
@@ -155,8 +178,8 @@ fn main() -> anyhow::Result<()> {
             std::fs::write(&out, serde_json::to_vec(&w)?)?;
             Ok(())
         }
-        Cmd::Build { sdk, winmd, tlb, winreg, proxy, out, web, include, sdk_version } => {
-            site::build(&site::Cfg { sdk: &sdk, winmd: &winmd, tlb: &tlb, winreg: &winreg, proxy: &proxy, out: &out, web: &web, include: &include, sdk_version })
+        Cmd::Build { sdk, winmd, tlb, winreg, proxy, implementations, out, web, include, sdk_version } => {
+            site::build(&site::Cfg { sdk: &sdk, winmd: &winmd, tlb: &tlb, winreg: &winreg, proxy: &proxy, implementations: &implementations, out: &out, web: &web, include: &include, sdk_version })
         }
         Cmd::Sdk { sysroot, out, keep, filter, netfx, sample, no_pch, no_batch } => {
             let netfx = sdk::find_netfx(&netfx);

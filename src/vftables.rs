@@ -38,7 +38,7 @@ pub struct Evidence {
 
 /// Interface a vftable is for, as `IFoo` or `Windows.Bar.IFoo`; and the class's
 /// decorated scope (`CFoo@@`).
-fn vftable_target(sym: &str) -> Option<(String, &str)> {
+pub(crate) fn vftable_target(sym: &str) -> Option<(String, &str)> {
     let s = sym.strip_prefix("??_7")?;
     let i = s.rfind("@@6B")?;
     let class = &s[..i + 2];

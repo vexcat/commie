@@ -27,6 +27,8 @@ pub struct Cfg<'a> {
     pub winreg: &'a Path,
     /// Proxy/stub tables (`commie win-proxy`); skipped if absent.
     pub proxy: &'a Path,
+    /// ATL classes (`commie win-impl`); skipped if absent.
+    pub implementations: &'a Path,
     pub out: &'a Path,
     pub web: &'a Path,
     /// SDK include dir, scanned for A/W name macros.
@@ -456,6 +458,13 @@ pub fn build(cfg: &Cfg) -> Result<()> {
         } else {
             eprintln!("no {}; run `commie win-proxy` to include proxy/stub tables", cfg.proxy.display());
         }
+        if cfg.implementations.exists() {
+            let doc: crate::atl::ImplDoc =
+                serde_json::from_slice(&fs::read(cfg.implementations)?).with_context(|| cfg.implementations.display().to_string())?;
+            crate::site_impl::merge(&doc, &wr, &mut ents, &mut by_guid, &mut by_name);
+        } else {
+            eprintln!("no {}; run `commie win-impl` to include ATL classes", cfg.implementations.display());
+        }
     } else {
         eprintln!("no {}; run `commie win-reg` to include Windows registrations", cfg.winreg.display());
     }
@@ -662,6 +671,19 @@ fn registry_guids(body: &serde_json::Map<String, Value>) -> Vec<(String, &'stati
     }
     for g in body.get("proxy_for").and_then(|p| p.as_array()).into_iter().flatten().filter_map(|v| v.as_str()) {
         out.push((g.to_string(), "interface"));
+    }
+    // ATL COM maps (interfaces) and implementers (CLSIDs).
+    for row in body.get("atl").and_then(|r| r.as_array()).into_iter().flatten() {
+        for i in row.get("interfaces").and_then(|r| r.as_array()).into_iter().flatten() {
+            if let Some(g) = i.get("iid").and_then(Value::as_str) {
+                out.push((g.to_string(), "interface"));
+            }
+        }
+    }
+    for r in body.get("atl_implementers").and_then(|r| r.as_array()).into_iter().flatten() {
+        if let Some(g) = r.get("clsid").and_then(Value::as_str) {
+            out.push((g.to_string(), "coclass"));
+        }
     }
     out.sort();
     out.dedup();

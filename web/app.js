@@ -269,6 +269,30 @@ function renderRegistry(e, rows, title, labels) {
   return `<h3>${title}</h3><table class="vt reg"><thead><tr>${bits ? '<th>View</th>' : ''}<th>Values</th><th>Component</th></tr></thead><tbody>${body}</tbody></table>`;
 }
 
+// ATL classes: a coclass's implementations (COM maps), an interface's implementers.
+const ATL_KINDS = { simple: '', aggregate: 'aggregate', blind_aggregate: 'blind aggregate', tear_off: 'tear-off',
+  cached_tear_off: 'cached tear-off', break: 'break', no_interface: 'no interface', func: 'function', unknown: '?' };
+function renderAtl(e) {
+  let h = '';
+  for (const r of e.atl || []) {
+    const rows = r.interfaces.map(i => {
+      const what = [ATL_KINDS[i.kind] ?? i.kind, i.handler ? `<code>${esc(i.handler)}</code>` : '', i.via ? `via <code>${esc(i.via)}</code>` : ''].filter(x => x).join(' ');
+      const impl = i.impl && i.impl.length
+        ? `<details><summary>${i.impl.length} method${i.impl.length > 1 ? 's' : ''}</summary><ol start="3" class="impl">${i.impl.map(f => `<li>${f ? `<code>${esc(f)}</code>` : '<span class="un">unknown</span>'}</li>`).join('')}</ol></details>` : '';
+      return `<tr class="own"><td>${i.iid ? regValue(i.iid, e) : '<span class="un">any</span>'}</td><td>${what}</td><td>${i.offset != null ? hex(i.offset) : ''}</td><td>${impl}</td></tr>`;
+    }).join('');
+    h += `<h3>ATL implementation</h3><p><code>${esc(r.class)}</code> in <code>${esc(r.file)}</code> &middot; ${regComponent(r)}</p>`
+      + `<table class="vt atl"><thead><tr><th>COM map interface</th><th>Entry</th><th>Offset</th><th>Implementation</th></tr></thead><tbody>${rows}</tbody></table>`;
+  }
+  const ib = e.atl_implementers;
+  if (ib && ib.length) {
+    const more = e.atl_implementers_count > ib.length ? ` (first ${ib.length} of ${e.atl_implementers_count})` : '';
+    h += `<h3>ATL implementations${more}</h3><table class="vt"><thead><tr><th>ATL class</th><th>CLSID</th><th>File</th><th>Entry</th></tr></thead><tbody>${ib.map(r =>
+      `<tr class="own"><td><code>${esc(r.class)}</code></td><td>${r.clsid ? regValue(r.clsid, e) : ''}</td><td><code>${esc(r.file)}</code></td><td>${esc(ATL_KINDS[r.kind] ?? r.kind)}</td></tr>`).join('')}</tbody></table>`;
+  }
+  return h;
+}
+
 function list(title, items, e) {
   if (!items || !items.length) return '';
   return `<h4>${title}</h4><ul>${items.map(n => `<li>${nameLink(n, e)}</li>`).join('')}</ul>`;
@@ -301,7 +325,7 @@ function entityBody(e) {
   h += list('Implemented by', e.implemented_by, e);
   h += renderVtable(e) + renderDispatch(e) + renderMembers(e);
   h += renderRegistry(e, e.registry, 'Registry', REG_LABELS) + renderRegistry(e, e.activation, 'Activation', ACT_LABELS)
-    + renderRegistry(e, e.proxy, 'Proxy/stub', PROXY_LABELS);
+    + renderRegistry(e, e.proxy, 'Proxy/stub', PROXY_LABELS) + renderAtl(e);
   if (e.proxy_for && e.proxy_for.length) {
     const more = e.proxy_for_count > e.proxy_for.length ? ` (first ${e.proxy_for.length})` : '';
     h += `<h4>Proxy/stub for ${e.proxy_for_count} interface${e.proxy_for_count === 1 ? '' : 's'}${more}</h4><ul class="cols">${e.proxy_for.map(g => `<li>${regValue(g, e)}</li>`).join('')}</ul>`;
@@ -322,7 +346,7 @@ function renderSingle(e) {
 function renderGuidPage(g, es) {
   if (es.length === 1) return renderSingle(es[0]);
   document.title = `{${g}} — commie`;
-  const isRich = e => e.vtable || e.winrt || e.dispatch || e.members || e.implements || e.types || e.alias_of || e.doc || e.registry || e.activation || e.proxy_for || e.proxy;
+  const isRich = e => e.vtable || e.winrt || e.dispatch || e.members || e.implements || e.types || e.alias_of || e.doc || e.registry || e.activation || e.proxy_for || e.proxy || e.atl || e.atl_implementers;
   const rich = es.filter(isRich);
   const simple = es.filter(e => !isRich(e)).sort((a, b) => (a.pid ?? -1) - (b.pid ?? -1) || a.name.localeCompare(b.name));
   let h = `<div class="kind">${es.length} items share this GUID</div><h1 class="g">{${esc(g)}}</h1>${guidLine(g)}`;
