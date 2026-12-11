@@ -28,6 +28,18 @@ python3 scripts/dev.py out/site 8787 [host]   # host defaults to 127.0.0.1
 
 Requires `clang-cl`, `lld-link`, `clang++` with clang/LLVM development headers (`clang-devel`, `llvm-devel`) and `xwin`.
 
+Windows corpus (input for proxy/stub and binary work; not used by `build` yet):
+
+```sh
+# wimlib, built locally (no root needed)
+curl -LO https://wimlib.net/downloads/wimlib-1.14.4.tar.gz && tar xzf wimlib-1.14.4.tar.gz
+(cd wimlib-1.14.4 && ./configure --prefix=$PWD/../vendor/tools --without-fuse --without-ntfs-3g && make -j && make install)
+
+cargo run --release -- win-extract --iso Windows11.iso --lof LOF.iso --out vendor/windows/<build>
+```
+
+Also requires `7z`, `wine` and `x86_64-w64-mingw32-gcc`.
+
 ### `sdk`: compile headers, read PDBs
 
 For every top-level header in the SDK's `um/`, `shared/` and `winrt/`, ATL's `atl*.h` (as `atl/…`)
@@ -107,6 +119,27 @@ What a type library adds when building:
 * Types found only in a type library (Rdcentraldb, workspace, ICorSvc*, enums, ...) become
   entities. Their vtable is the base's vtable plus their own methods. As with headers, only
   types with a GUID get a page.
+
+### `win-extract`
+
+Lays out a Windows build by component (the unit Windows servicing installs) instead of by
+installed path, covering every edition in `install.wim` and the language-neutral Features on
+Demand from a Languages and Optional Features ISO:
+
+* `manifests/<component>.manifest`: component manifests. They list each file with its
+  destination path and every registry key the component writes, which is where COM
+  registrations (`Interface\{IID}\ProxyStubClsid32`, `CLSID\...\InprocServer32`, `TypeLib`) live.
+  This includes features the image stages but doesn't enable.
+* `components/<component>/`: payload files. By default only PE files, type libraries and
+  `.winmd` are kept (`--all-files` keeps everything). The `r/`/`f/` delta subdirectories are skipped.
+* `packages/*.mum`: package manifests, from the image's `servicing/Packages` and the FOD cabs.
+* `index.json`: the editions, and for each component and package, which editions and FOD cabs carry it.
+
+Files are read straight from the WIM with wimlib. A path present in several editions is the same
+resource and is extracted once. Most manifests are DCM-compressed: `DCM\x01` followed by a PA30
+delta against a dictionary in `wcp.dll` (resource type 0x266, id 1). `tools/dcmdec.c` is built with
+mingw and decodes them in place under Wine (prefix `vendor/tools/wineprefix`). It uses
+`wcp.dll` and `UpdateCompression.dll` from the image's newest servicing stack.
 
 ## Site data (`out/site/data`, all `*.json.gz` except `meta.json`)
 

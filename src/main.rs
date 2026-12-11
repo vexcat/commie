@@ -5,6 +5,7 @@ mod sdk;
 mod site;
 mod site_tlb;
 mod tlb;
+mod win;
 mod winmd;
 
 use clap::{Parser, Subcommand};
@@ -74,6 +75,23 @@ enum Cmd {
         out: PathBuf,
     },
     /// Merge extractor outputs and write compressed site data.
+    /// Extract every component of an install.wim (all editions) and the
+    /// language-neutral Features on Demand of a LOF ISO.
+    WinExtract {
+        /// Windows installation ISO
+        #[arg(long)]
+        iso: PathBuf,
+        /// Languages and Optional Features ISO
+        #[arg(long)]
+        lof: Option<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value = "vendor/tools")]
+        tools: PathBuf,
+        /// Keep every payload file, not just PE/typelib/winmd
+        #[arg(long)]
+        all_files: bool,
+    },
     Build {
         #[arg(long, default_value = "out/sdk/sdk.json")]
         sdk: PathBuf,
@@ -97,6 +115,7 @@ fn main() -> anyhow::Result<()> {
         Cmd::FetchWinmd { cache, out } => fetch::fetch_winmd(&cache, &out),
         Cmd::FetchNetfx { cache, out } => fetch::fetch_netfx(&cache, &out),
         Cmd::Tlb { inputs, out } => tlb::run(&inputs, &out),
+        Cmd::WinExtract { iso, lof, out, tools, all_files } => win::run_extract(&win::Cfg { iso, lof, out, tools, all_files }),
         Cmd::Winmd { input, out } => {
             let w = winmd::extract(&input)?;
             eprintln!("{} interfaces/delegates, {} classes", w.interfaces.len(), w.classes.len());
