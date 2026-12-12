@@ -104,7 +104,7 @@ The ~360 WinRT namespace headers (`winrt/Windows.*.h`) are compiled as **one bat
 A batch that fails is split in half until every part compiles (`--no-batch` disables it).
 
 Headers that don't compile with the plain prelude are retried with others, in order: without
-`INITGUID` (GUID redefinitions); with common prerequisites (winsock2, ole2, ks/ksmedia, d3d9, lm, …);
+`INITGUID` (GUID redefinitions); with common prerequisites (winsock2, ole2, richedit, ks/ksmedia, d3d9, lm, …);
 plus ATL (`atlbase.h`/`atlcom.h`); plus `cor.h`. Alternatives are probed syntax-only (`/Zs`).
 `status.json` records which prelude worked (tried first next run) and, for failures, a hash of the
 header and preludes: an unchanged failure only retries the plain prelude. Failures are listed in
@@ -241,6 +241,13 @@ references are links.
 **Registrations are kept verbatim**, on the object they are about: an object's keys, its ProgIDs',
 its AppID's executables', its WinRT server's. The 64- and 32-bit copies of the same keys are one row.
 
+**IIDs of declared interfaces** come from `__declspec(uuid)`, else from an `IID_IFoo` constant in the headers.
+Where a header only declares the constant (`ITextServices`), its value is the one that binaries' symbols
+of that name have, if they all agree. If they don't, each IID whose reconstructed vtable fits the declaration
+gets it: both of `ITextHost`'s (RichEdit's, and an older one that DirectUI and Explorer still use), but of
+the two `IMessage`s only MAPI's, not CDO's. None of them is preferred: a derived interface's base is then the
+declaration itself, which has no page.
+
 **Names** have one spelling (`spelling.rs`): WinRT's as in metadata, whether they come as
 `ABI::Windows::...`, `__x_ABI_CWindows_...`, `__FIVector_1_HSTRING` or `IVector<HSTRING*>`. Other names become
 aliases. IIDs that nothing names get one from symbols (`naming.rs`): each place in a symbol that may name an
@@ -269,9 +276,9 @@ right. With build 26300 and SDK 10.0.28000:
 | | With a proxy | Implementations only |
 |---|---|---|
 | Length | 99.96% | 98.80% where likely exact; upper bounds are exact 83.26% of the time |
-| Base | 98.98% | 95.72% |
+| Base | 98.98% | 95.70% |
 | Method names | 99.97% | 99.83% |
-| C++ parameter types | 97.65% | 97.89% |
+| C++ parameter types | 97.65% | 97.86% |
 
 ## Site
 

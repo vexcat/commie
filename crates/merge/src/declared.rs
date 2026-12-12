@@ -5,6 +5,7 @@ use crate::catalog::{Interface, Item, Kind, Method, Param, Ref, WinRt};
 use crate::items::{Items, rank};
 use crate::spelling::{clean, clean_type};
 use commie_core::guid::{IINSPECTABLE, IUNKNOWN};
+use commie_facts::guidsymbols::GuidSymbolFacts;
 use commie_facts::headers::{GuidSym, HeaderFacts, VType};
 use commie_facts::winmd::{WMethod, WinmdFacts};
 use std::collections::{HashMap, HashSet};
@@ -39,7 +40,17 @@ fn is_helper(t: &str) -> bool {
     t.contains("_impl<")
 }
 
-pub fn headers(facts: &HeaderFacts, items: &mut Items) {
+/// `IFoo` of `IID_IFoo`, decorated or not. Not of one inside a namespace, which may be another's.
+fn iid_constant(sym: &str) -> Option<&str> {
+    let plain = match sym.strip_prefix('?') {
+        Some(d) => d.split_once('@').filter(|(_, rest)| rest.starts_with('@'))?.0,
+        None => sym,
+    };
+    plain.strip_prefix("IID_").or_else(|| plain.strip_prefix("DIID_")).filter(|n| !n.is_empty())
+}
+
+/// `symbols`: the binaries' GUID symbols, for IIDs whose values no header has.
+pub fn headers(facts: &HeaderFacts, symbols: &GuidSymbolFacts, items: &mut Items) {
     let source = format!("sdk:{}", facts.sdk_version);
     let types = Types {
         by_key: facts.types.iter().map(|t| (t.key(), t)).collect(),
@@ -112,6 +123,28 @@ pub fn headers(facts: &HeaderFacts, items: &mut Items) {
         items.set_guid(i, &g.guid);
         items.all[i].kind = Some(Kind::Interface);
         items.all[i].alias(&g.name);
+    }
+
+    // Some headers only declare the constant (`EXTERN_C const IID IID_ITextServices;`): its
+    // value is in the binaries. Unrelated interfaces can share a name (MAPI's and CDO's
+    // IMessage), so only if all of them agree.
+    let mut values: HashMap<&str, HashSet<&str>> = HashMap::new();
+    for (sym, guid) in symbols.files.iter().flat_map(|f| &f.symbols) {
+        if let Some(name) = iid_constant(sym) {
+            values.entry(name).or_default().insert(guid);
+        }
+    }
+    for (name, &i) in &by_name {
+        if items.all[i].guid.is_some() || items.all[i].kind() != Kind::Interface {
+            continue;
+        }
+        let Some(guids) = values.get(name.as_str()).filter(|g| g.len() == 1) else { continue };
+        let guid = guids.iter().next().unwrap();
+        if items.with_guid(guid).iter().any(|&j| items.all[j].name == *name) {
+            continue;
+        }
+        items.set_guid(i, guid);
+        items.all[i].alias(&format!("IID_{name}"));
     }
 
     // uuid'd records without a vtable.
@@ -265,5 +298,52 @@ pub fn constants(facts: &HeaderFacts, items: &mut Items) {
         let i = items.add(k, name.clone(), rank::DECLARED, Some(guid.clone()));
         items.all[i].pid = *pid;
         items.all[i].source(&source);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commie_facts::guidsymbols::GuidSymbolFile;
+
+    #[test]
+    fn iid_constants() {
+        assert_eq!(iid_constant("IID_ITextHost"), Some("ITextHost"));
+        assert_eq!(iid_constant("?IID_ITextHost@@3U_GUID@@B"), Some("ITextHost"));
+        assert_eq!(iid_constant("?IID_ITextHost@Other@@3U_GUID@@B"), None);
+        assert_eq!(iid_constant("CLSID_Foo"), None);
+    }
+
+    /// An interface whose IID only binaries have gets it, unless they disagree.
+    #[test]
+    fn iids_from_binaries() {
+        let ty = |name: &str| VType {
+            name: name.into(),
+            file: "um/x.h".into(),
+            line: 1,
+            size: 8,
+            guid: None,
+            bases: vec!["IUnknown".into()],
+            base_guids: vec![Some(IUNKNOWN.into())],
+            methods: vec![],
+        };
+        let headers = HeaderFacts { types: vec![ty("ITextServices"), ty("IMessage")], ..Default::default() };
+        let file = |symbols: &[(&str, &str)]| GuidSymbolFile {
+            comp: String::new(),
+            path: String::new(),
+            symbols: symbols.iter().map(|(s, g)| (s.to_string(), g.to_string())).collect(),
+        };
+        let text = "8d33f740-cf58-11ce-a89d-00aa006cadc5";
+        let symbols = GuidSymbolFacts {
+            files: vec![
+                file(&[("IID_ITextServices", text), ("IID_IMessage", "00020307-0000-0000-c000-000000000046")]),
+                file(&[("IID_ITextServices", text), ("IID_IMessage", "cd000020-8b95-11d1-82db-00c04fb1625d")]),
+            ],
+        };
+        let mut items = Items::default();
+        super::headers(&headers, &symbols, &mut items);
+        let guid = |n: &str| items.all.iter().find(|e| e.name == n).unwrap().guid.as_deref();
+        assert_eq!(guid("ITextServices"), Some(text));
+        assert_eq!(guid("IMessage"), None);
     }
 }

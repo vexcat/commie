@@ -450,7 +450,7 @@ fn preludes(ntddi: &str) -> Vec<String> {
     let rich = concat!(
         "#define SECURITY_WIN32\n",
         "#include <winsock2.h>\n#include <ws2tcpip.h>\n#include <windows.h>\n#undef GetCurrentTime\n",
-        "#include <ole2.h>\n#include <devpropdef.h>\n#include <lm.h>\n#include <winternl.h>\n#include <gdiplus.h>\n",
+        "#include <ole2.h>\n#include <richedit.h>\n#include <devpropdef.h>\n#include <lm.h>\n#include <winternl.h>\n#include <gdiplus.h>\n",
         "#include <strmif.h>\n#include <d3d9.h>\n#include <ks.h>\n#include <ksmedia.h>\n#include <wsdapi.h>\n",
         "#include <eaptypes.h>\n#include <mprapi.h>\n#include <qos.h>\n#include <sspi.h>\n",
         "#define OUR_GUID_ENTRY(name,l,w1,w2,b1,b2,b3,b4,b5,b6,b7,b8) DEFINE_GUID(name,l,w1,w2,b1,b2,b3,b4,b5,b6,b7,b8);\n",

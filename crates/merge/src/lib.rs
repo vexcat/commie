@@ -151,6 +151,55 @@ fn interface_ids(items: &[Item]) -> HashMap<String, u32> {
     out
 }
 
+/// Whether a reconstructed vtable can be the declared one: no method contradicts it, and at
+/// least half of those the interface adds are known to agree.
+fn fits_declaration(items: &[Item], declared: u32, made: u32) -> bool {
+    let (Some(d), Some(m)) = (&items[declared as usize].interface, &items[made as usize].interface) else { return false };
+    let length = match m.extent {
+        Extent::Exact | Extent::Likely => m.slots == d.slots,
+        Extent::AtMost => m.slots >= d.slots,
+        Extent::Unknown => false,
+    };
+    let names: HashMap<u32, &str> = catalog::vtable(items, made).into_iter().filter(|(_, m)| !m.name.is_empty()).map(|(_, m)| (m.slot, m.name.as_str())).collect();
+    let same = |m: &catalog::Method| names.get(&m.slot).map(|n| n.eq_ignore_ascii_case(&m.name));
+    let agree = d.methods.iter().filter(|m| same(m) == Some(true)).count();
+    length && agree > 0 && agree * 2 >= d.methods.len() && catalog::vtable(items, declared).iter().all(|(_, m)| same(m) != Some(false))
+}
+
+/// Declarations whose IID no header gives, and on which binaries disagree: different interfaces
+/// of one name (MAPI's and CDO's `IMessage`), or one whose IID changed (`ITextHost`). Each IID of
+/// that name whose reconstruction fits the declaration gets it; none is preferred, so the
+/// item without an IID stays what derived interfaces refer to.
+fn declare_by_shape(items: &mut [Item]) {
+    let mut by_name: HashMap<&str, (Vec<u32>, Vec<u32>)> = HashMap::new();
+    for (i, e) in items.iter().enumerate().filter(|(_, e)| e.kind() == Kind::Interface) {
+        let Some(f) = &e.interface else { continue };
+        match (&e.guid, f.shape) {
+            (None, Shape::Declared) if !e.headers.is_empty() => by_name.entry(&e.name).or_default().0.push(i as u32),
+            // (Only a name that the IID's own symbol gives, not one guessed by a pattern.)
+            (Some(_), Shape::Proxy | Shape::Implementations) if e.name_from.as_ref().is_some_and(|n| n.rule == "symbol") => by_name.entry(&e.name).or_default().1.push(i as u32),
+            _ => {}
+        }
+    }
+    let mut found: Vec<(u32, u32)> = Vec::new();
+    for (declared, made) in by_name.values() {
+        if let [d] = declared[..] {
+            found.extend(made.iter().filter(|&&m| fits_declaration(items, d, m)).map(|&m| (d, m)));
+        }
+    }
+    found.sort();
+    for &(d, m) in &found {
+        let d = &items[d as usize];
+        let (interface, headers, sources, aliases) = (d.interface.clone(), d.headers.clone(), d.sources.clone(), d.aliases.clone());
+        let e = &mut items[m as usize];
+        eprintln!("{} {} has the vtable that {} declares", e.name, e.guid.as_deref().unwrap_or(""), headers[0].0);
+        (e.interface, e.headers) = (interface, headers);
+        let own = std::mem::replace(&mut e.sources, sources);
+        own.iter().for_each(|s| e.source(s));
+        aliases.iter().for_each(|a| e.alias(a));
+    }
+}
+
 /// Interface shapes: directions for declared ones, everything for the others.
 fn shapes(items: &mut [Item], files: &[classes::File], proxies: &HashMap<&str, Proxied>, hints: &registrations::Hints, macros: &HashSet<&str>) {
     link::bases(items);
@@ -232,6 +281,8 @@ fn shapes(items: &mut [Item], files: &[classes::File], proxies: &HashMap<&str, P
         f.methods.retain(|m| !(m.inherited && m.slot < slots));
     }
 
+    declare_by_shape(items);
+
     // The proxy knows the directions of what headers declare without annotations in the PDB.
     let mut directed = 0;
     for (g, p) in proxies {
@@ -308,7 +359,7 @@ fn merge(facts: &Facts, clock: &mut Clock) -> Catalog {
     let mut items = Items::default();
 
     // What is declared.
-    declared::headers(&facts.headers, &mut items);
+    declared::headers(&facts.headers, &facts.symbols, &mut items);
     declared::metadata(&facts.winmd, &facts.headers.sdk_version, &mut items);
     let mut uses: HashMap<(&str, String), u32> = HashMap::new();
     for (s, g) in facts.symbols.files.iter().flat_map(|f| &f.symbols) {
@@ -412,4 +463,43 @@ fn merge(facts: &Facts, clock: &mut Clock) -> Catalog {
     eprintln!("{total} interfaces: {unnamed} unnamed, {shapeless} without a vtable");
     std::mem::forget(files);
     Catalog { sdk: facts.headers.sdk_version.clone(), build: build.clone(), components: comps.used, items, classes }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use catalog::Method;
+
+    fn item(guid: Option<&str>, shape: Shape, extent: Extent, slots: u32, methods: &[&str]) -> Item {
+        let methods = methods.iter().enumerate().map(|(i, n)| Method { slot: 3 + i as u32, name: n.to_string(), ..Default::default() }).collect();
+        Item {
+            kind: Some(Kind::Interface),
+            name: "IFoo".into(),
+            guid: guid.map(String::from),
+            headers: if guid.is_none() { vec![("um/foo.h".into(), 1)] } else { vec![] },
+            name_from: guid.map(|_| NameEvidence { rule: "symbol".into(), votes: 1, of: 1 }),
+            interface: Some(Interface { methods, slots, extent, shape, ..Default::default() }),
+            ..Default::default()
+        }
+    }
+
+    /// Every IID that fits the declaration gets it, and only those.
+    #[test]
+    fn declared_by_shape() {
+        use Extent::*;
+        let made = |g, extent, slots, methods: &[&str]| item(Some(g), Shape::Implementations, extent, slots, methods);
+        let mut items = vec![
+            item(None, Shape::Declared, Exact, 7, &["A", "B", "C", "D"]),
+            made("same", Likely, 7, &["A", "B", "C", "D"]),
+            made("half", AtMost, 8, &["A", "", "C", "", "Own"]),
+            made("other", Likely, 7, &["A", "B", "C", "X"]),
+            made("longer", Likely, 8, &["A", "B", "C", "D", "E"]),
+            made("shorter", AtMost, 6, &["A", "B", "C"]),
+            made("vague", AtMost, 7, &["A", "", "", ""]),
+        ];
+        declare_by_shape(&mut items);
+        let got: Vec<&str> = items.iter().filter(|e| !e.headers.is_empty()).filter_map(|e| e.guid.as_deref()).collect();
+        assert_eq!(got, ["same", "half"]);
+        assert_eq!(items[2].interface.as_ref().unwrap().slots, 7);
+    }
 }
