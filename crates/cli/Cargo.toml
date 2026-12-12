@@ -1,0 +1,14 @@
+[package]
+name = "commie"
+description = "COM interface / GUID database pipeline"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+commie-core.workspace = true
+commie-assets.workspace = true
+commie-facts.workspace = true
+commie-merge.workspace = true
+commie-site.workspace = true
+anyhow.workspace = true
+clap = { version = "4.6.10", features = ["derive"] }

@@ -1,0 +1,14 @@
+[package]
+name = "commie-site"
+description = "Static site from the catalog"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+commie-core.workspace = true
+commie-merge.workspace = true
+anyhow.workspace = true
+hex.workspace = true
+serde_json.workspace = true
+flate2 = "1.1.11"
+rayon.workspace = true

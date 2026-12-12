@@ -233,16 +233,56 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
 name = "commie"
-version = "0.1.0"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "commie-assets",
+ "commie-core",
+ "commie-facts",
+ "commie-merge",
+ "commie-site",
+]
+
+[[package]]
+name = "commie-assets"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "cab",
- "clap",
+ "commie-core",
  "flate2",
  "hex",
- "iced-x86",
  "msi",
+ "object",
+ "pdb",
+ "rayon",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "sha2",
+ "ureq",
+]
+
+[[package]]
+name = "commie-core"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
  "msvc-demangler",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "commie-facts"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "commie-assets",
+ "commie-core",
+ "hex",
+ "iced-x86",
  "object",
  "pdb",
  "rayon",
@@ -252,8 +292,32 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "ureq",
  "windows-metadata",
+]
+
+[[package]]
+name = "commie-merge"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "commie-core",
+ "commie-facts",
+ "rayon",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "commie-site"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "commie-core",
+ "commie-merge",
+ "flate2",
+ "hex",
+ "rayon",
+ "serde_json",
 ]
 
 [[package]]

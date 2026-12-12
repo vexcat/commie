@@ -1,0 +1,415 @@
+//! The merge: from what each strategy found to one catalog of types.
+//!
+//! What is trusted for what, best first:
+//!
+//! | | Names | Vtable | Types |
+//! |---|---|---|---|
+//! | headers, metadata | yes | exact | declared; metadata adds parameter names |
+//! | type libraries | yes | exact, perhaps of an older version | declared, with flags and DISPIDs |
+//! | proxies | interfaces' (MIDL's own) | exact length; base within a file | wire types; directions |
+//! | registry | interfaces' if they are identifiers | (ignored: `NumMethods` is often wrong) | |
+//! | symbols near a GUID | interfaces', by calibrated patterns | | |
+//! | implementing classes | methods', by vote | upper bound | the implementation's C++ types |
+//!
+//! Facts are only read here, never changed; registrations go into the catalog verbatim.
+pub mod catalog;
+mod classes;
+mod components;
+mod declared;
+mod items;
+mod link;
+mod naming;
+mod reconstruct;
+mod registrations;
+mod spelling;
+mod typelibs;
+
+use anyhow::{Context, Result};
+use catalog::{Answer, Catalog, Class, Extent, Interface, Item, Kind, NameEvidence, Proxy, Ref, Shape};
+use commie_core::guid::IUNKNOWN;
+use commie_facts as facts;
+use components::Components;
+use items::{Items, rank};
+use rayon::prelude::*;
+use reconstruct::{Known, Proxied};
+use serde::de::DeserializeOwned;
+use spelling::{clean, interface_like, unqualified};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::time::Instant;
+
+struct Facts {
+    headers: facts::headers::HeaderFacts,
+    winmd: facts::winmd::WinmdFacts,
+    typelibs: facts::typelib::TypelibFacts,
+    components: facts::components::ComponentFacts,
+    registry: facts::registry::RegistryFacts,
+    proxies: facts::proxy::ProxyFacts,
+    atl: facts::atl::AtlFacts,
+    queries: facts::queryinterface::QiFacts,
+    vftables: facts::vftables::VftableFacts,
+    symbols: facts::guidsymbols::GuidSymbolFacts,
+    references: facts::references::ReferenceFacts,
+}
+
+/// A strategy's document; nothing, if it wasn't run.
+fn read<T: DeserializeOwned + Default>(dir: &Path, file: &str) -> Result<T> {
+    let p = dir.join(file);
+    if !p.exists() {
+        eprintln!("no {}: merging without it", p.display());
+        return Ok(T::default());
+    }
+    commie_core::load(&p)
+}
+
+impl Facts {
+    fn load(dir: &Path) -> Result<Facts> {
+        std::thread::scope(|s| {
+            let vftables = s.spawn(|| read(dir, facts::vftables::FILE));
+            let queries = s.spawn(|| read(dir, facts::queryinterface::FILE));
+            let references = s.spawn(|| read(dir, facts::references::FILE));
+            let registry = s.spawn(|| read(dir, facts::registry::FILE));
+            let headers = s.spawn(|| read(dir, facts::headers::FILE));
+            Ok(Facts {
+                winmd: read(dir, facts::winmd::FILE)?,
+                typelibs: read(dir, facts::typelib::FILE)?,
+                components: read(dir, facts::components::FILE)?,
+                proxies: read(dir, facts::proxy::FILE)?,
+                atl: read(dir, facts::atl::FILE)?,
+                symbols: read(dir, facts::guidsymbols::FILE)?,
+                headers: headers.join().unwrap()?,
+                registry: registry.join().unwrap()?,
+                queries: queries.join().unwrap()?,
+                vftables: vftables.join().unwrap()?,
+                references: references.join().unwrap()?,
+            })
+        })
+    }
+}
+
+struct Clock(Instant);
+
+impl Clock {
+    fn lap(&mut self, what: &str) {
+        eprintln!("[{:5.1}s] {what}", self.0.elapsed().as_secs_f64());
+        self.0 = Instant::now();
+    }
+}
+
+/// Sort items by kind and name, so that ids follow what people look for first.
+fn sort(items: &mut Vec<Item>) {
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by_cached_key(|&i| (items[i].kind(), items[i].name.to_ascii_lowercase(), items[i].name.clone(), items[i].guid.clone(), i));
+    let mut to = vec![0u32; items.len()];
+    for (new, &old) in order.iter().enumerate() {
+        to[old] = new as u32;
+    }
+    let mut old: Vec<Option<Item>> = std::mem::take(items).into_iter().map(Some).collect();
+    items.extend(order.iter().map(|&i| old[i].take().unwrap()));
+    for e in items.iter_mut() {
+        for b in e.interface.iter_mut().flat_map(|f| &mut f.bases) {
+            b.item = b.item.map(|i| to[i as usize]);
+        }
+        e.proxy_for.iter_mut().for_each(|i| *i = to[*i as usize]);
+        e.proxy_for.sort();
+    }
+}
+
+/// `{iid}*` in wire types -> the interface's name, where it has one.
+fn name_types(i: usize, f: &mut Interface, items: &[Item], ids: &HashMap<String, u32>, links: &mut Vec<(usize, String, u32)>) {
+    for t in f.methods.iter_mut().flat_map(|m| m.params.iter_mut().map(|p| &mut p.ty).chain(&mut m.ret)) {
+        let mut out = String::new();
+        let mut rest = t.as_str();
+        while let Some((before, after)) = rest.split_once('{') {
+            out.push_str(before);
+            let Some((g, after)) = after.split_once('}') else {
+                out.push('{');
+                rest = after;
+                continue;
+            };
+            match ids.get(g).filter(|&&id| items[id as usize].name_rank != rank::NONE) {
+                Some(&id) => {
+                    out.push_str(&items[id as usize].name);
+                    links.push((i, items[id as usize].name.clone(), id));
+                }
+                None => out.push_str(&format!("{{{g}}}")),
+            }
+            rest = after;
+        }
+        out.push_str(rest);
+        *t = out;
+    }
+}
+
+fn interface_ids(items: &[Item]) -> HashMap<String, u32> {
+    let mut out = HashMap::new();
+    for (i, e) in items.iter().enumerate().filter(|(_, e)| e.kind().is_interface()) {
+        if let Some(g) = &e.guid {
+            out.entry(g.clone()).or_insert(i as u32);
+        }
+    }
+    out
+}
+
+/// Interface shapes: directions for declared ones, everything for the others.
+fn shapes(items: &mut [Item], files: &[classes::File], proxies: &HashMap<&str, Proxied>, hints: &registrations::Hints, macros: &HashSet<&str>) {
+    link::bases(items);
+    let ids = interface_ids(items);
+    // Known lengths.
+    let mut len: HashMap<String, usize> = HashMap::new();
+    let mut declared: Vec<reconstruct::Declared> = Vec::new();
+    for (g, &i) in &ids {
+        let e = &items[i as usize];
+        if e.interface.as_ref().is_some_and(|f| f.slots > 0) {
+            let vt = catalog::vtable(items, i);
+            len.insert(g.clone(), vt.len());
+            let complete = vt.iter().enumerate().all(|(k, m)| m.1.slot as usize == k);
+            if complete && vt.len() > 3 && !e.headers.is_empty() {
+                let base = e.interface.as_ref().and_then(|f| f.bases.first()).and_then(|b| items[b.item? as usize].guid.clone());
+                declared.push((g.clone(), base, vt.iter().map(|m| (m.1.name.clone(), e.winrt.is_none().then(|| m.1.params.iter().map(|p| p.ty.clone()).collect()))).collect()));
+            }
+        }
+    }
+    for (g, p) in proxies {
+        len.entry(g.to_string()).or_insert(p.iface.methods as usize);
+    }
+    let mut named: HashMap<String, Vec<String>> = HashMap::new();
+    for (g, &i) in &ids {
+        let e = &items[i as usize];
+        for n in std::iter::once(&e.name).chain(&e.aliases) {
+            named.entry(n.clone()).or_default().push(g.clone());
+        }
+    }
+    let pairs = reconstruct::pairings(files, &len, &named);
+    let is_winrt = |e: &Item| e.name.split_once('.').is_some() && interface_like(unqualified(&e.name)) && !unqualified(&e.name).ends_with("Handler");
+    let winrt: HashSet<String> = ids.iter().filter(|(_, i)| is_winrt(&items[**i as usize])).map(|(g, _)| g.clone()).collect();
+    let known = Known { macros, winrt: &winrt, len: &len, registered_base: &hints.bases };
+    reconstruct::calibrate(&declared, proxies, &pairs, &known);
+
+    let mut todo: Vec<(&String, u32)> = ids.iter().map(|(g, i)| (g, *i)).filter(|(_, i)| items[*i as usize].interface.is_none()).collect();
+    todo.sort();
+    let made: Vec<(u32, Interface)> = todo
+        .par_iter()
+        .filter_map(|(g, i)| Some((*i, reconstruct::infer(g, proxies.get(g.as_str()), pairs.get(g.as_str()).map(Vec::as_slice).unwrap_or(&[]), &known)?)))
+        .collect();
+    let mut links = Vec::new();
+    let mut counts: HashMap<(Shape, Extent), usize> = HashMap::new();
+    for (i, mut f) in made {
+        *counts.entry((f.shape, f.extent)).or_default() += 1;
+        name_types(i as usize, &mut f, items, &ids, &mut links);
+        let e = &mut items[i as usize];
+        for m in f.methods.iter_mut().filter(|m| m.name == "~") {
+            m.name = format!("~{}", unqualified(&e.name));
+        }
+        e.interface = Some(f);
+    }
+    for (i, n, id) in links {
+        items[i].links.insert(n, id);
+    }
+    let mut counts: Vec<String> = counts.iter().map(|((s, e), n)| format!("{n} {s:?}/{e:?}")).collect();
+    counts.sort();
+    eprintln!("reconstructed: {}", counts.join(", "));
+
+    // A base that nothing describes is at least an IUnknown.
+    let based: HashSet<String> = items.iter().filter_map(|e| e.interface.as_ref()).filter(|f| f.shape != Shape::Declared).filter_map(|f| f.bases[0].guid.clone()).collect();
+    for g in based {
+        let Some(&i) = ids.get(&g) else { continue };
+        items[i as usize].interface.get_or_insert_with(|| Interface {
+            bases: vec![Ref::new("IUnknown", Some(IUNKNOWN.into()))],
+            slots: 3,
+            extent: Extent::Unknown,
+            shape: Shape::Implementations,
+            ..Default::default()
+        });
+    }
+    // Reconstructed bases are known by IID; slots that turn out to be described there go.
+    for i in 0..items.len() {
+        let Some(b) = items[i].interface.as_ref().filter(|f| f.shape != Shape::Declared).and_then(|f| f.bases.first()).cloned() else { continue };
+        let Some(&id) = b.guid.as_ref().and_then(|g| ids.get(g)) else { continue };
+        let (name, slots) = (items[id as usize].name.clone(), items[id as usize].interface.as_ref().map_or(0, |f| f.slots));
+        let f = items[i].interface.as_mut().unwrap();
+        (f.bases[0].name, f.bases[0].item) = (name, Some(id));
+        f.methods.retain(|m| !(m.inherited && m.slot < slots));
+    }
+
+    // The proxy knows the directions of what headers declare without annotations in the PDB.
+    let mut directed = 0;
+    for (g, p) in proxies {
+        let Some(f) = ids.get(*g).and_then(|&i| items[i as usize].interface.as_mut()).filter(|f| f.shape == Shape::Declared) else { continue };
+        if f.slots != p.iface.methods {
+            continue;
+        }
+        for m in &mut f.methods {
+            let Some(w) = (m.slot as usize).checked_sub(3).and_then(|k| p.iface.procs.get(k)?.as_ref()) else { continue };
+            let types: Vec<&str> = m.params.iter().map(|q| q.ty.as_str()).collect();
+            if !types.is_empty() && m.params.iter().all(|q| q.attrs.is_empty()) && !p.iface.names.contains_key(&m.slot) && reconstruct::fits_wire(&w.params, &types) {
+                m.params.iter_mut().zip(&w.params).for_each(|(q, w)| q.attrs = w.attrs.clone());
+                directed += 1;
+            }
+        }
+    }
+    eprintln!("{directed} declared methods got their parameters' directions from proxies");
+}
+
+/// The class table, by item ids; names for classes with a CLSID nothing else knows.
+fn implementations(files: &[classes::File], comps: &mut Components, items: &[Item]) -> Vec<Class> {
+    let ids = interface_ids(items);
+    let coclass: HashMap<&str, u32> = items.iter().enumerate().filter(|(_, e)| e.kind() == Kind::Coclass).filter_map(|(i, e)| Some((e.guid.as_deref()?, i as u32))).collect();
+    // Names an interface may be spelled with in a vftable symbol.
+    let mut out = Vec::new();
+    for f in files {
+        for c in &f.classes {
+            let at = |o: u64| -> Vec<&str> {
+                let here = c.entries.iter().filter_map(|e| e.own()).filter(|e| e.1 == o).filter_map(|e| ids.get(e.0));
+                here.flat_map(|&i| std::iter::once(&items[i as usize].name).chain(&items[i as usize].aliases)).map(String::as_str).collect()
+            };
+            let coclass = c.clsid.and_then(|g| coclass.get(g)).copied();
+            let interfaces = c
+                .entries
+                .iter()
+                .map(|e| {
+                    let id = e.iid.and_then(|g| ids.get(g)).copied();
+                    // IUnknown's slots are the wrapper's; the rest are the class's own.
+                    let functions = coclass
+                        .and(e.own())
+                        .and_then(|(_, o)| c.vftable_at(o, &at(o)))
+                        .map(|v| {
+                            let n = id.and_then(|i| items[i as usize].interface.as_ref()).map_or(v.slots.len(), |f| f.slots as usize);
+                            v.slots.iter().take(n).skip(3).map(|s| s.and_then(classes::readable)).collect()
+                        })
+                        .unwrap_or_default();
+                    Answer { interface: id, kind: e.kind.into(), offset: e.offset, handler: e.handler.clone(), via: e.via.map(String::from), functions }
+                })
+                .collect();
+            out.push(Class { name: c.name.clone(), component: comps.get(f.comp), file: f.path.into(), found: c.found, coclass, partial: c.partial, interfaces });
+        }
+    }
+    out
+}
+
+pub fn run(dir: &Path, out: &Path) -> Result<()> {
+    let start = Instant::now();
+    let mut clock = Clock(start);
+    let facts = Facts::load(dir).with_context(|| format!("facts in {}", dir.display()))?;
+    clock.lap("facts read");
+    let catalog = merge(&facts, &mut clock);
+    commie_core::save(out, &catalog)?;
+    clock.lap("catalog written");
+    eprintln!("{} items, {} classes; {:.1}s in all", catalog.items.len(), catalog.classes.len(), start.elapsed().as_secs_f64());
+    // (Dropping gigabytes of small strings takes seconds.)
+    std::mem::forget((facts, catalog));
+    Ok(())
+}
+
+fn merge(facts: &Facts, clock: &mut Clock) -> Catalog {
+    let build = &facts.components.build;
+    let source = format!("win:{build}");
+    let mut comps = Components::new(&facts.components);
+    let mut items = Items::default();
+
+    // What is declared.
+    declared::headers(&facts.headers, &mut items);
+    declared::metadata(&facts.winmd, &facts.headers.sdk_version, &mut items);
+    let mut uses: HashMap<(&str, String), u32> = HashMap::new();
+    for (s, g) in facts.symbols.files.iter().flat_map(|f| &f.symbols) {
+        if let Some(n) = spelling::own_name(s) {
+            *uses.entry((g, n)).or_default() += 1;
+        }
+    }
+    declared::unite(&mut items, |g, n| uses.get(&(g, n.to_string())).copied().unwrap_or(0));
+    typelibs::merge(&facts.typelibs, &mut items);
+    clock.lap("declared types");
+
+    // What Windows registers and marshals.
+    let hints = registrations::merge(&facts.registry, build, &mut comps, &mut items);
+    let proxies = reconstruct::proxied(&facts.proxies);
+    for f in &facts.proxies.files {
+        for p in &f.interfaces {
+            let name = p.name.as_deref().map(clean);
+            let i = items.interface_called(&p.iid, name.as_deref()).unwrap_or_else(|| items.interface_or_new(&p.iid));
+            let component = comps.get(&f.comp);
+            let e = &mut items.all[i];
+            e.source(&source);
+            let row = Proxy { component, file: f.path.clone(), idl: p.idl.clone(), methods: p.methods };
+            if !e.proxies.contains(&row) {
+                e.proxies.push(row);
+            }
+            if let Some(n) = &name {
+                e.propose(n, rank::PROXY);
+            }
+        }
+    }
+    declared::constants(&facts.headers, &mut items);
+    clock.lap("registrations and proxies");
+
+    // What its classes implement.
+    let files = classes::read(&facts.atl, &facts.queries, &facts.vftables);
+    clock.lap("classes");
+    for f in &files {
+        for e in f.classes.iter().flat_map(|c| &c.entries) {
+            if let Some(g) = e.iid {
+                let i = items.interface_or_new(g);
+                items.all[i].source(&source);
+            }
+        }
+        for c in &f.classes {
+            if let Some(g) = c.clsid {
+                let i = items.find(g, |k| k == Kind::Coclass).unwrap_or_else(|| items.add(Kind::Coclass, c.name.clone(), rank::SYMBOLS, Some(g.into())));
+                let e = &mut items.all[i];
+                e.source(&source);
+                e.alias(&c.name);
+            }
+        }
+    }
+    let known: HashMap<String, Vec<String>> = items
+        .all
+        .iter()
+        .filter(|e| e.kind().is_interface())
+        .filter_map(|e| {
+            // (Descriptions aren't names to compare with.)
+            let names = std::iter::once(&e.name).chain(&e.aliases).filter(|n| e.is_named() && interface_like(unqualified(n)) || e.name_rank <= rank::TYPELIB);
+            Some((e.guid.clone()?, names.cloned().collect()))
+        })
+        .collect();
+    let mut by_symbols = [0, 0];
+    for (g, n) in naming::decide(&files, &facts.symbols, &facts.references, &known) {
+        let i = items.interface_or_new(&g);
+        let e = &mut items.all[i];
+        by_symbols[(n.rule == "symbol") as usize] += 1;
+        let name = clean(&n.name);
+        e.source(&source);
+        e.propose(&name, rank::SYMBOLS);
+        n.others.iter().for_each(|o| e.alias(o));
+        if e.name == name {
+            e.name_from = Some(NameEvidence { rule: n.rule, votes: n.votes, of: n.of });
+        }
+    }
+    // Classes that only a symbol of their CLSID names.
+    for (s, g) in facts.symbols.files.iter().flat_map(|f| &f.symbols) {
+        let Some(n) = s.trim_start_matches('?').strip_prefix("CLSID_") else { continue };
+        if let Some(i) = items.find(g, |k| k == Kind::Coclass) {
+            let e = &mut items.all[i];
+            if e.name_rank == rank::NONE {
+                e.propose(n.split('@').next().unwrap_or(n), rank::SYMBOLS);
+            }
+        }
+    }
+    registrations::name_stub_classes(&mut items);
+    eprintln!("names from symbols: {} by the IID's own, {} by patterns", by_symbols[1], by_symbols[0]);
+    clock.lap("names");
+
+    let mut items = items.all;
+    sort(&mut items);
+    shapes(&mut items, &files, &proxies, &hints, &facts.headers.aw_macros.iter().map(String::as_str).collect());
+    clock.lap("shapes");
+    let classes = implementations(&files, &mut comps, &items);
+    link::signatures(&mut items);
+    clock.lap("links");
+
+    let unnamed = items.iter().filter(|e| e.kind() == Kind::Interface && e.name_rank == rank::NONE).count();
+    let shapeless = items.iter().filter(|e| e.kind() == Kind::Interface && e.interface.is_none()).count();
+    let total = items.iter().filter(|e| e.kind() == Kind::Interface).count();
+    eprintln!("{total} interfaces: {unnamed} unnamed, {shapeless} without a vtable");
+    std::mem::forget(files);
+    Catalog { sdk: facts.headers.sdk_version.clone(), build: build.clone(), components: comps.used, items, classes }
+}

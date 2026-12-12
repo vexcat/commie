@@ -1,0 +1,89 @@
+//! The site: one JSON record per item with a page ([`pages`]), the indexes the client searches
+//! ([`index`]), and the static files around them, ready to publish.
+//!
+//! Everything shown was decided by the merge. Here vtables are flattened, lists are turned
+//! around (an interface's implementers) and cut to what a page can show.
+//!
+//! Layout under `<out>/data/`, all gzip'd JSON except `meta.json`:
+//!   meta.json      counts, batch boundaries, chunk sizes
+//!   e/<n>          item records, ids batch_starts[n]..
+//!   c/<n>          name catalog chunks: [[name, kind, url], ...]
+//!   g/<xx>         GUID -> [id, ...], xx = first 2 hex digits
+//!   n/<xx>         lowercase exact name -> [id, ...], xx = fnv1a & 0xff
+//!   t/<hex>        trigram -> delta-encoded name ids, hex = the trigram's first two characters
+mod index;
+mod output;
+mod pages;
+
+use anyhow::Result;
+use commie_merge::catalog::{Catalog, Item, Kind};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// Static files, as the repository has them.
+const STATIC: [(&str, &str); 2] = [("app.js", include_str!("../web/app.js")), ("app.css", include_str!("../web/app.css"))];
+
+/// Canonical URL: `/g/<guid>`, or `/winrt/<name>` for WinRT types without a GUID (runtime classes
+/// are identified by name). Anything else without a GUID gets no page.
+fn href(e: &Item) -> Option<String> {
+    match &e.guid {
+        Some(g) => Some(format!("/g/{g}")),
+        None if e.kind() == Kind::RuntimeClass || e.winrt.is_some() => Some(format!("/winrt/{}", output::url_escape(&e.name))),
+        None => None,
+    }
+}
+
+/// Items with a page, numbered as the site numbers them.
+struct Pages<'a> {
+    catalog: &'a Catalog,
+    /// Page -> item.
+    items: Vec<u32>,
+    /// Item -> URL.
+    urls: Vec<Option<String>>,
+}
+
+impl<'a> Pages<'a> {
+    fn iter(&self) -> impl Iterator<Item = (usize, &'a Item, &str)> {
+        self.items.iter().enumerate().map(|(p, &i)| (p, &self.catalog.items[i as usize], self.urls[i as usize].as_deref().unwrap()))
+    }
+}
+
+pub fn run(catalog: &Path, out: &Path) -> Result<()> {
+    let catalog: Catalog = commie_core::load(catalog)?;
+    let urls: Vec<Option<String>> = catalog.items.iter().map(href).collect();
+    let items = (0..urls.len() as u32).filter(|&i| urls[i as usize].is_some()).collect();
+    let pages = Pages { catalog: &catalog, items, urls };
+    eprintln!("{} pages; {} types without a GUID have none", pages.items.len(), catalog.items.len() - pages.items.len());
+
+    // Into a fresh directory, then swapped in: a failed build leaves the old site alone.
+    let mut w = output::Writer::new(&out.join("data.new"))?;
+    let batch_starts = w.batches(pages::records(&pages))?;
+    let names = index::write(&pages, &mut w)?;
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for (_, e, _) in pages.iter() {
+        *counts.entry(e.kind().name()).or_default() += 1;
+    }
+    let meta = json!({
+        "sdk": catalog.sdk,
+        "windows": catalog.build,
+        "items": pages.items.len(),
+        "names": names,
+        "counts": counts,
+        "batch_starts": batch_starts,
+        "catalog_chunk": index::CATALOG_CHUNK,
+    });
+    w.plain("meta.json", &meta)?;
+    let data = out.join("data");
+    if data.exists() {
+        std::fs::remove_dir_all(&data)?;
+    }
+    std::fs::rename(out.join("data.new"), &data)?;
+    std::fs::create_dir_all(out.join("static"))?;
+    for (name, text) in STATIC {
+        std::fs::write(out.join("static").join(name), text)?;
+    }
+    eprintln!("{names} names; {} data files, {:.1} MiB compressed", w.files, w.bytes as f64 / 1048576.0);
+    eprintln!("{counts:?}");
+    Ok(())
+}

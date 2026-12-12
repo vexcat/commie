@@ -1,0 +1,21 @@
+[package]
+name = "commie-assets"
+description = "Getting and opening Windows and SDK files"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+commie-core.workspace = true
+anyhow.workspace = true
+hex.workspace = true
+object.workspace = true
+pdb.workspace = true
+rayon.workspace = true
+roxmltree.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+cab = "0.6.0"
+flate2 = "1.1.11"
+msi = "0.11.1"
+ureq = "3.6.0"

@@ -1,0 +1,22 @@
+[package]
+name = "commie-facts"
+description = "What each discovery strategy finds, as it finds it"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+commie-core.workspace = true
+commie-assets.workspace = true
+anyhow.workspace = true
+hex.workspace = true
+object.workspace = true
+pdb.workspace = true
+rayon.workspace = true
+regex.workspace = true
+roxmltree.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info", "fast_fmt"] }
+rustc-hash = "2.1.4"
+windows-metadata = "0.102.0"
