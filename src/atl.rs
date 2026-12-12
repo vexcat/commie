@@ -32,12 +32,47 @@ pub struct ImplFile {
     pub comp: String,
     pub path: String,
     pub classes: Vec<AtlClass>,
+    /// `win-qi`: the symbols its vftables' `raw_ix` index.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub syms: Vec<String>,
+}
+
+impl ImplFile {
+    /// Intern the vftables' symbols (a file's classes share most of them).
+    pub fn pack(&mut self) {
+        let mut ix: HashMap<String, u32> = HashMap::new();
+        for v in self.classes.iter_mut().flat_map(|c| &mut c.vftables) {
+            v.raw_ix = std::mem::take(&mut v.raw)
+                .into_iter()
+                .map(|s| match s {
+                    None => 0,
+                    Some(s) => *ix.entry(s).or_insert_with_key(|s| {
+                        self.syms.push(s.clone());
+                        self.syms.len() as u32
+                    }),
+                })
+                .collect();
+            v.slots.clear();
+        }
+    }
+
+    pub fn unpack(&mut self) {
+        for v in self.classes.iter_mut().flat_map(|c| &mut c.vftables) {
+            v.raw = v.raw_ix.iter().map(|&i| (i > 0).then(|| self.syms[i as usize - 1].clone())).collect();
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
 pub struct AtlClass {
     /// C++ name (`ATL::CComClassFactory`).
     pub name: String,
+    /// How its interfaces are known, when not from a COM map: `QISearch`, `code`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub how: Option<String>,
+    /// The search of its QueryInterface may have missed interfaces.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clsid: Option<String>,
     pub entries: Vec<Entry>,
@@ -104,10 +139,14 @@ pub struct Vft {
     /// thunk (`adjustor{32}`), 0 for a plain QueryInterface.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slots: Vec<Option<String>>,
     /// The slots' decorated symbols (C++ signatures; method names for `win-proxy`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub raw: Vec<Option<String>>,
+    /// `raw` as indices into `ImplFile::syms`, plus 1 (0: unknown).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raw_ix: Vec<u32>,
     /// Code pointers from the vftable's start, ignoring where it ends (an upper bound).
     #[serde(default)]
     pub bound: u32,
@@ -116,8 +155,16 @@ pub struct Vft {
     pub rva: u32,
 }
 
-fn name_only(sym: &str) -> Option<String> {
+pub(crate) fn name_only(sym: &str) -> Option<String> {
     msvc_demangler::demangle(sym, DemangleFlags::NAME_ONLY).ok()
+}
+
+/// What a vftable symbol says it is for: `{for `IFoo'}` (C++ spelling `Ns::IFoo`, dotted
+/// for WinRT ABI types), or a template base spelled as demangled.
+pub(crate) fn vftable_for(sym: &str) -> Option<String> {
+    crate::vftables::vftable_target(sym)
+        .map(|t| if sym.contains("@ABI@@") { t.0 } else { t.0.replace('.', "::") })
+        .or_else(|| name_only(sym)?.split_once("{for `").map(|(_, r)| r.trim_end_matches("'}").to_string()))
 }
 
 /// `?_GetEntries@CFoo@@SAPEBU_ATL_INTMAP_ENTRY@ATL@@XZ`: the class whose map it returns.
@@ -158,6 +205,11 @@ fn pick_sym<'a>(names: &'a [String], class_scope: Option<&str>) -> Option<&'a St
             }
         }
     }
+}
+
+/// Decorated scopes of the classes with a COM map.
+pub(crate) fn mapped_scopes(pubs: &Publics) -> std::collections::BTreeSet<String> {
+    pubs.by_rva.values().flatten().filter_map(|n| map_class(n)).map(|m| m.1).collect()
 }
 
 fn func_name(names: &[String], class_scope: Option<&str>) -> Option<String> {
@@ -249,7 +301,7 @@ fn subobject_offset(img: &Image, pubs: &Publics, rva: u32, owner: &str) -> Optio
 /// destructor (`??_G`/`??_E`) past slot 3: a class's own virtual functions follow the
 /// interface's. A destructor at slot 3 is the interface's own (C++ abstract classes
 /// used as interfaces declare one first).
-fn read_vftable(img: &Image, pubs: &Publics, rva: u32, scope: &str, starts: &std::collections::BTreeSet<u32>) -> (Vec<Option<String>>, u32) {
+pub(crate) fn read_vftable(img: &Image, pubs: &Publics, rva: u32, scope: &str, starts: &std::collections::BTreeSet<u32>) -> (Vec<Option<String>>, u32) {
     let end = starts.range(rva + 1..).next().copied().unwrap_or(u32::MAX);
     let code_at = |k: u32| -> Option<u32> {
         let f = img.u64(img.base + (rva + 8 * k) as u64)?;
@@ -388,12 +440,7 @@ pub(crate) fn read_file(img: &Image, pubs: &Publics) -> Vec<AtlClass> {
             } else if let Some(s) = n.strip_prefix("??_7") {
                 if let Some(i) = s.rfind("@@6B") {
                     let owner = Some(s[..i + 2].to_string());
-                    let d = name_only(n);
-                    // `{for `IFoo'}` (dotted for WinRT), or a template base spelled as demangled.
-                    // C++ spelling (`Ns::IFoo`), dotted only for WinRT ABI types.
-                    let target = crate::vftables::vftable_target(n)
-                        .map(|t| if n.contains("@ABI@@") { t.0 } else { t.0.replace('.', "::") })
-                        .or_else(|| d.as_deref().and_then(|d| d.split_once("{for `")).map(|(_, r)| r.trim_end_matches("'}").to_string()));
+                    let target = vftable_for(n);
                     if let Some(owner) = owner {
                         vfts.entry(owner).or_default().push((target, rva));
                     }
@@ -426,7 +473,7 @@ pub(crate) fn read_file(img: &Image, pubs: &Publics) -> Vec<AtlClass> {
                 .flatten()
                 .map(|(t, rva)| {
                     let (raw, bound) = read_vftable(img, pubs, *rva, scope, &starts);
-                    Vft { for_: t.clone(), offset: subobject_offset(img, pubs, *rva, owner), slots: raw.iter().map(|s| s.as_ref().and_then(readable)).collect(), raw, bound, rva: *rva }
+                    Vft { for_: t.clone(), offset: subobject_offset(img, pubs, *rva, owner), slots: raw.iter().map(|s| s.as_ref().and_then(readable)).collect(), raw, raw_ix: vec![], bound, rva: *rva }
                 })
                 .collect();
             v.sort_by(|a, b| a.for_.cmp(&b.for_));
@@ -435,7 +482,6 @@ pub(crate) fn read_file(img: &Image, pubs: &Publics) -> Vec<AtlClass> {
         // Adjustors are relative to the first base that declares QueryInterface, which sits
         // at offset 0 only when the class's first polymorphic base is an interface
         // (CAxHostWindow derives from CWindowImpl first). The lowest COM map offset is that
-        // base's.
         // base's, unless that base isn't in the map: keep whichever shift lines more map
         // offsets up with vftables.
         let map_offs: std::collections::BTreeSet<u64> = entries.iter().filter(|e| e.kind == "simple").filter_map(|e| e.offset).collect();
@@ -450,7 +496,7 @@ pub(crate) fn read_file(img: &Image, pubs: &Publics) -> Vec<AtlClass> {
                 }
             }
         }
-        out.push(AtlClass { name: class.clone(), clsid: objmap.get(short).cloned(), entries, vftables });
+        out.push(AtlClass { name: class.clone(), how: None, partial: false, clsid: objmap.get(short).cloned(), entries, vftables });
     }
     out
 }
@@ -467,7 +513,7 @@ pub fn run(corpus: &Path, out: &Path, symbols_dir: &Path) -> Result<()> {
                 let pubs = symbols::load(symbols_dir, &pdb).ok()??;
                 let img = Image::parse(&data, &ords, None)?;
                 let classes = read_file(&img, &pubs);
-                (!classes.is_empty()).then(|| ImplFile { comp: f.comp.clone(), path: f.path.clone(), classes })
+                (!classes.is_empty()).then(|| ImplFile { comp: f.comp.clone(), path: f.path.clone(), classes, syms: vec![] })
             })
             .collect(),
     };

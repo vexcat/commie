@@ -277,6 +277,8 @@ function renderRegistry(e, rows, title, labels) {
 // ATL classes: a coclass's implementations (COM maps), an interface's implementers.
 const ATL_KINDS = { simple: '', aggregate: 'aggregate', blind_aggregate: 'blind aggregate', tear_off: 'tear-off',
   cached_tear_off: 'cached tear-off', break: 'break', no_interface: 'no interface', func: 'function', unknown: '?' };
+// Where a class's interfaces were read from.
+const HOW = { 'COM map': 'ATL COM map', QISearch: 'QITAB', code: 'QueryInterface code' };
 function renderAtl(e) {
   let h = '';
   for (const r of e.atl || []) {
@@ -289,11 +291,11 @@ function renderAtl(e) {
     h += `<h3>ATL implementation</h3><p><code>${esc(r.class)}</code> in <code>${esc(r.file)}</code> &middot; ${regComponent(r)}</p>`
       + `<table class="vt atl"><thead><tr><th>COM map interface</th><th>Entry</th><th>Offset</th><th>Implementation</th></tr></thead><tbody>${rows}</tbody></table>`;
   }
-  const ib = e.atl_implementers;
+  const ib = e.implementers;
   if (ib && ib.length) {
-    const more = e.atl_implementers_count > ib.length ? ` (first ${ib.length} of ${e.atl_implementers_count})` : '';
-    h += `<h3>ATL implementations${more}</h3><table class="vt"><thead><tr><th>ATL class</th><th>CLSID</th><th>File</th><th>Entry</th></tr></thead><tbody>${ib.map(r =>
-      `<tr class="own"><td><code>${esc(r.class)}</code></td><td>${r.clsid ? regValue(r.clsid, e) : ''}</td><td><code>${esc(r.file)}</code></td><td>${esc(ATL_KINDS[r.kind] ?? r.kind)}</td></tr>`).join('')}</tbody></table>`;
+    const more = e.implementers_count > ib.length ? ` (first ${ib.length} of ${e.implementers_count})` : '';
+    h += `<h3>Implementations${more}</h3><table class="vt"><thead><tr><th>Class</th><th>CLSID</th><th>File</th><th>Entry</th><th>Found in</th></tr></thead><tbody>${ib.map(r =>
+      `<tr class="own"><td><code>${esc(r.class)}</code></td><td>${r.clsid ? regValue(r.clsid, e) : ''}</td><td><code>${esc(r.file)}</code></td><td>${esc(ATL_KINDS[r.kind] ?? r.kind)}</td><td>${esc(HOW[r.how] ?? r.how)}</td></tr>`).join('')}</tbody></table>`;
   }
   return h;
 }
@@ -351,7 +353,7 @@ function renderSingle(e) {
 function renderGuidPage(g, es) {
   if (es.length === 1) return renderSingle(es[0]);
   document.title = `{${g}} — commie`;
-  const isRich = e => e.vtable || e.winrt || e.dispatch || e.members || e.implements || e.types || e.alias_of || e.doc || e.registry || e.activation || e.proxy_for || e.proxy || e.atl || e.atl_implementers;
+  const isRich = e => e.vtable || e.winrt || e.dispatch || e.members || e.implements || e.types || e.alias_of || e.doc || e.registry || e.activation || e.proxy_for || e.proxy || e.atl || e.implementers;
   const rich = es.filter(isRich);
   const simple = es.filter(e => !isRich(e)).sort((a, b) => (a.pid ?? -1) - (b.pid ?? -1) || a.name.localeCompare(b.name));
   let h = `<div class="kind">${es.length} items share this GUID</div><h1 class="g">{${esc(g)}}</h1>${guidLine(g)}`;

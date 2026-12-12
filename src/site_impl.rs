@@ -4,7 +4,7 @@
 //! implementing binary, the C++ class and its COM map (the interfaces its
 //! QueryInterface answers, how, and at which offset), with the functions
 //! implementing each interface's methods where the class's vftable is known.
-//! Interfaces get `atl_implementers`: the ATL classes whose COM map lists them.
+//! Interfaces get `implementers`: the ATL classes whose COM map lists them.
 
 use crate::atl::ImplDoc;
 use crate::site::{Entity, slot};
@@ -39,6 +39,30 @@ fn add_source(e: &mut Entity, s: &str) {
     }
 }
 
+/// `IFoo` of `Ns.IFoo` / `Ns::IFoo<Ns::Bar>`.
+fn last(n: &str) -> &str {
+    let head = n.split('<').next().unwrap_or(n);
+    &n[head.rfind([':', '.']).map_or(0, |i| i + 1)..]
+}
+
+/// The interface a vftable's name says it is for, if it names one (`IFoo`, `Ns::IFoo`;
+/// a generic only for the GUIDs WinRT computes for those), not a base class.
+fn interface_name(n: &str, iid: &str) -> Option<String> {
+    let generic = n.contains('<');
+    let n = if generic {
+        if iid.as_bytes().get(14) != Some(&b'5') {
+            return None;
+        }
+        n.replace("struct ", "").replace("class ", "").replace("enum ", "").replace("ABI::", "").replace("::", ".")
+    } else {
+        n.to_string()
+    };
+    let l = last(&n);
+    let l = l.strip_prefix("__").unwrap_or(l);
+    let named = l.len() > 1 && l.starts_with('I') && l[1..].starts_with(|c: char| c.is_ascii_uppercase()) && !l.split('<').next().unwrap_or(l).contains("Impl");
+    (named && !n.contains('`') && n.len() < 400 && (generic || !n.contains(' '))).then_some(n)
+}
+
 pub fn merge(doc: &ImplDoc, wr: &WinReg, ents: &mut Vec<Entity>, by_guid: &mut HashMap<String, usize>, by_name: &mut HashMap<String, usize>) {
     let source = format!("win:{}", wr.build);
     let comp_idx: HashMap<&str, u32> = wr.components.iter().enumerate().map(|(i, c)| (c.id.as_str(), i as u32)).collect();
@@ -60,10 +84,15 @@ pub fn merge(doc: &ImplDoc, wr: &WinReg, ents: &mut Vec<Entity>, by_guid: &mut H
     // only entry there.
     let mut found: BTreeMap<&str, BTreeMap<String, u32>> = BTreeMap::new();
     for c in doc.files.iter().flat_map(|f| &f.classes) {
-        let mut per_off: HashMap<u64, u32> = HashMap::new();
+        // Per offset: how many IIDs are new, and the names of the known ones.
+        let mut per_off: HashMap<u64, (u32, Vec<&str>)> = HashMap::new();
         for e in &c.entries {
-            if let (Some(o), "simple") = (e.offset, e.kind.as_str()) {
-                *per_off.entry(o).or_default() += 1;
+            if let (Some(o), "simple", Some(g)) = (e.offset, e.kind.as_str(), &e.iid) {
+                let p = per_off.entry(o).or_default();
+                match iface.get(g) {
+                    Some(&i) => p.1.push(last(&ents[i].name)),
+                    None => p.0 += 1,
+                }
             }
         }
         for e in &c.entries {
@@ -71,13 +100,11 @@ pub fn merge(doc: &ImplDoc, wr: &WinReg, ents: &mut Vec<Entity>, by_guid: &mut H
             let names = found.entry(g).or_default();
             let vname = e
                 .offset
-                .filter(|o| e.kind == "simple" && per_off.get(o) == Some(&1))
-                .and_then(|o| c.vftable_at(o, &[]))
-                .and_then(|v| v.for_.clone())
-                .filter(|n| {
-                    // An interface name (`IFoo`, `Ns::IFoo`), not a template or a base class.
-                    let last = n.rsplit([':', '.']).next().unwrap_or(n);
-                    !n.contains(['<', ' ']) && last.len() > 1 && last.starts_with('I') && last[1..].starts_with(|c: char| c.is_ascii_uppercase())
+                .filter(|_| e.kind == "simple")
+                .and_then(|o| {
+                    let p = per_off.get(&o).filter(|p| p.0 == 1)?;
+                    let n = interface_name(c.vftable_at(o, &[])?.for_.as_deref()?, g)?;
+                    (!p.1.contains(&last(&n))).then_some(n)
                 });
             // Weights: an IID symbol beats a vftable name.
             if let Some(n) = &e.iid_name {
@@ -161,7 +188,7 @@ pub fn merge(doc: &ImplDoc, wr: &WinReg, ents: &mut Vec<Entity>, by_guid: &mut H
                 }
                 if let Some(ii) = ii {
                     let list = implementers.entry(ii).or_default();
-                    let mut r = json!({"class": c.name, "file": f.path, "kind": e.kind});
+                    let mut r = json!({"class": c.name, "file": f.path, "kind": e.kind, "how": c.how.as_deref().unwrap_or("COM map")});
                     if let Some(g) = &c.clsid {
                         r["clsid"] = json!(g);
                     }
@@ -208,9 +235,9 @@ pub fn merge(doc: &ImplDoc, wr: &WinReg, ents: &mut Vec<Entity>, by_guid: &mut H
         list.sort_by(|a, b| (a["clsid"].is_null(), a["class"].as_str(), a["file"].as_str()).cmp(&(b["clsid"].is_null(), b["class"].as_str(), b["file"].as_str())));
         list.dedup();
         let e = &mut ents[i];
-        e.body.insert("atl_implementers_count".into(), json!(list.len()));
+        e.body.insert("implementers_count".into(), json!(list.len()));
         list.truncate(MAX_IMPLEMENTERS);
-        e.body.insert("atl_implementers".into(), json!(list));
+        e.body.insert("implementers".into(), json!(list));
     }
     eprintln!("ATL: {classes} classes; {new_ifaces} interfaces created, {built} vtables built ({exact} likely exact); {n_atl} coclasses ({created} created), {n_ifaces} interfaces with implementers, {with_impl} COM map entries with method implementations");
 }

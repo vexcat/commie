@@ -40,6 +40,7 @@ cargo run --release -- win-reg --corpus vendor/windows/<build>   # -> out/winreg
 cargo run --release -- win-proxy --corpus vendor/windows/<build> # -> out/proxy.json (used by build)
 cargo run --release -- win-symbols --corpus vendor/windows/<build> # PDB publics of every x64 binary
 cargo run --release -- win-impl --corpus vendor/windows/<build>  # -> out/impl.json (used by build)
+cargo run --release -- win-qi --corpus vendor/windows/<build>    # -> out/qi.json (used by build)
 ```
 
 Also requires `7z`, `wine` and `x86_64-w64-mingw32-gcc`.
@@ -213,12 +214,12 @@ merged into servers) and writes them to `out/proxy.json`.
   * A function that sits in several slots was folded with others, so it doesn't vote.
   * A slot's C++ signature must fit its NDR procedure: the same parameter count, and the same
     pointer depth where the wire type is a scalar.
-  * ATL COM maps add votes. They say which interfaces sit at each vftable's offset (see
-    `win-impl`), which also covers primary vftables (`??_7CComObject<CFoo>@@6B@`) and vftables
+  * COM maps and emulated QueryInterfaces add votes. They say which interfaces sit at each
+    vftable's offset (see `win-impl`, `win-qi`), which also covers primary vftables (`??_7CComObject<CFoo>@@6B@`) and vftables
     named for template bases (`IDispatchImpl<IFoo,…>`). Each vftable votes once per interface.
   * A name needs over two thirds of the votes of all vftables for the interface.
-  * On interfaces that SDK headers also describe, 13,879 of 13,886 names chosen this way match
-    the headers. The misses are mostly implementation-side wrappers (IMFTransform slots
+  * On interfaces that SDK headers also describe, 48,638 of 48,647 names chosen this way match
+    the headers, and 18,818 of 18,822 match WinRT metadata. The misses are mostly implementation-side wrappers (IMFTransform slots
     implemented by `MFTProcessOutput`, ...).
 
 What `build` does with it:
@@ -274,23 +275,72 @@ What `build` does with it:
 * A coclass whose CLSID an object map names gets an **ATL implementation** section: the C++
   class, binary and component, and its COM map, with the functions implementing each
   interface's methods. Classes with a CLSID no other source knows become coclass entities.
-* Interfaces get an **ATL implementations** table: the ATL classes whose COM maps list them
-  (first 300).
-* Interfaces without a vtable from any other source (COM-map-only, registry-only) get one
+* Interfaces get an **Implementations** table: the classes whose COM map or QueryInterface
+  (see `win-qi`) answers them (first 300).
+* Interfaces without a vtable from any other source get one
   from their implementing vftables.
   * Classes are used only if every interface of known length in their map pairs with a
     vftable at least that long.
   * The method count is the shortest implementing vftable. It is shown as likely exact when
     some class has the interface alone at a non-zero offset: only the primary vftable carries
     a class's own virtual functions. Otherwise it is an upper bound.
-  * On interfaces of known length, likely-exact counts are right 565 times in 571; upper
-    bounds are exact 904 times in 1,550.
+  * On interfaces of known length, likely-exact counts are right 6,316 times in 6,405;
+    upper bounds are exact 5,716 times in 6,682.
   * The base is the longest known interface listed at the same offset. Methods are named
     when two thirds of the implementing functions agree, with C++ types from their
     decorated names.
-* IIDs only COM maps know become interfaces of their own. Each is named by the binary's
-  `IID_IFoo` symbol, else by the vftable at the entry's offset when it is the only entry
-  there and named like an interface (`IFoo`, `Ns::IFoo`), else `IID {…}`.
+* IIDs only implementations know become interfaces of their own. Each is named by the
+  binary's `IID_IFoo` or `guid_v<IFoo>` symbol, else by the vftable at the entry's offset
+  when it is the only new IID there and the vftable is named for an interface that no known
+  IID there has (`IFoo`, `Ns::IFoo`), else `IID {…}`.
+
+### `win-qi`
+
+Finds what every other QueryInterface answers (inline comparisons, WRL, C++/WinRT, C++/CX,
+`QISearch` tables, home-grown tables) by running it. `src/emu.rs` is the engine, `src/qi.rs`
+works out the classes; the whole corpus takes about a minute.
+
+* **Classes:** the unit is a class's vftables (`??_7CFoo@@6BIFoo@@@`) whose slot 0 is a COM
+  QueryInterface. Each slot 0 is run until it reaches the function they share; `this` there
+  gives each subobject's offset. The vftables are then placed on a made-up object, so the
+  query's own virtual calls resolve.
+* **Search:** the interpreter tracks the IID's 16 bytes through registers, memory and flags.
+  Each comparison of IID bytes (with an immediate, a dword of a split constant, a 16-byte
+  constant, a table row, in SSE or `memcmp`) tells which value would have matched, and the
+  function runs again with those bytes filled in. No list of candidate IIDs is needed. An
+  IID that comes back with `*ppv` inside the object is an interface at that offset; one
+  that comes back with another object is a tear-off or aggregate.
+* **What the image doesn't determine** (fields, other objects, results of imports, writable
+  data) is opaque, and branches on it are tried both ways. Helpers that get neither the IID
+  nor `ppv` are run but not searched: if what they saw was opaque, so is their result.
+* `QISearch` and atl.dll's `AtlInternalQueryInterface` are modelled; other tables need
+  nothing special.
+* **Split implementations:** an aggregatable class's public QueryInterface only asks its
+  controlling unknown. Its inner one is found in another vftable (`CUnknown`,
+  `ctl::ComObject`) or another virtual function (`v_InternalQueryInterface`,
+  `PrivateQueryInterface`).
+
+How complete the search was is recorded per class (`--raw <file>` writes all of it):
+
+* `gaps`: what could not be followed, such as an IID compared with one only known at run
+  time, handed to an unknown function, or only ever leading to a crash. `open`: branches on opaque values only seen going
+  one way. `states_cut`: an IID was not retried in every opaque state. 93% of complete
+  classes have none of these. About half the rest are in dxcapturereplay.dll, which keeps its
+  interfaces in a run-time map.
+* `ran` / `total`: instructions run in the functions that handle the IID (96%).
+* Vftables named for an interface that no IID reaches. 94% are reached; the rest are mostly
+  not exposed (`INonDelegatingUnknown`, bases of aggregated XAML objects).
+
+Checks: against ATL COM maps, 16,159 entries match, 27 are missed, 11 have another offset and
+32 could not be placed. Against [angr](https://angr.io) with a fully symbolic IID, on
+84 sampled classes: 319 answers agree, no offset differs, and the one IID only angr found was
+a bug here, since fixed. angr does not finish on the classes with gaps, so it can't settle
+those.
+
+`--file <dll> --class <text>` prints the classes whose vftable symbols contain the text.
+
+Classes that are only bases of others (C++/WinRT's `produce<…>`, ...) are left out, as are
+WRL and C++/WinRT templates when a named class in the file answers the same.
 
 ## Site data (`out/site/data`, all `*.json.gz` except `meta.json`)
 

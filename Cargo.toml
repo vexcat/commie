@@ -9,6 +9,7 @@ cab = "0.6.0"
 clap = { version = "4.6.10", features = ["derive"] }
 flate2 = "1.1.11"
 hex = "0.4.3"
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info", "fast_fmt"] }
 msi = "0.11.1"
 msvc-demangler = "0.11.0"
 object = "0.41.1"
@@ -16,6 +17,7 @@ pdb = "0.8.0"
 rayon = "1.12.0"
 regex = "1.13.2"
 roxmltree = "0.21.2"
+rustc-hash = "2.1.4"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"

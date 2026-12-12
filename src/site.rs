@@ -29,6 +29,7 @@ pub struct Cfg<'a> {
     pub proxy: &'a Path,
     /// ATL classes (`commie win-impl`); skipped if absent.
     pub implementations: &'a Path,
+    pub queries: &'a Path,
     pub out: &'a Path,
     pub web: &'a Path,
     /// SDK include dir, scanned for A/W name macros.
@@ -459,8 +460,17 @@ pub fn build(cfg: &Cfg) -> Result<()> {
             eprintln!("no {}; run `commie win-proxy` to include proxy/stub tables", cfg.proxy.display());
         }
         if cfg.implementations.exists() {
-            let doc: crate::atl::ImplDoc =
+            let mut doc: crate::atl::ImplDoc =
                 serde_json::from_slice(&fs::read(cfg.implementations)?).with_context(|| cfg.implementations.display().to_string())?;
+            if cfg.queries.exists() {
+                let mut q: crate::atl::ImplDoc = serde_json::from_slice(&fs::read(cfg.queries)?).with_context(|| cfg.queries.display().to_string())?;
+                for f in &mut q.files {
+                    f.unpack();
+                }
+                doc.files.extend(q.files);
+            } else {
+                eprintln!("no {}; run `commie win-qi` to include other QueryInterface implementations", cfg.queries.display());
+            }
             crate::site_impl::merge(&doc, &wr, &mut ents, &mut by_guid, &mut by_name);
         } else {
             eprintln!("no {}; run `commie win-impl` to include ATL classes", cfg.implementations.display());
@@ -680,7 +690,7 @@ fn registry_guids(body: &serde_json::Map<String, Value>) -> Vec<(String, &'stati
             }
         }
     }
-    for r in body.get("atl_implementers").and_then(|r| r.as_array()).into_iter().flatten() {
+    for r in body.get("implementers").and_then(|r| r.as_array()).into_iter().flatten() {
         if let Some(g) = r.get("clsid").and_then(Value::as_str) {
             out.push((g.to_string(), "coclass"));
         }

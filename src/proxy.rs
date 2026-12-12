@@ -97,10 +97,11 @@ pub struct PParam {
 }
 
 pub(crate) struct Sec<'a> {
-    va: u64,
-    vsize: u64,
-    data: &'a [u8],
+    pub(crate) va: u64,
+    pub(crate) vsize: u64,
+    pub(crate) data: &'a [u8],
     pub(crate) exec: bool,
+    pub(crate) write: bool,
 }
 
 /// Names of functions other DLLs export by ordinal only (oleaut32's BSTR_UserSize, ...),
@@ -113,6 +114,17 @@ pub(crate) struct Ordinals {
 impl Ordinals {
     pub(crate) fn none() -> Self {
         Ordinals { paths: HashMap::new(), cache: Default::default() }
+    }
+
+    /// The corpus's system32 DLLs.
+    pub(crate) fn system(files: &[winreg::CompFile]) -> Self {
+        Ordinals {
+            paths: files
+                .iter()
+                .filter_map(|f| f.path.strip_prefix("%systemroot%\\system32\\").filter(|n| !n.contains('\\')).map(|n| (n.to_string(), f.file.clone())))
+                .collect(),
+            cache: Default::default(),
+        }
     }
 
     fn name(&self, dll: &str, ord: u16) -> Option<String> {
@@ -145,7 +157,7 @@ pub(crate) struct Image<'a> {
     end: u64,
     pub(crate) secs: Vec<Sec<'a>>,
     /// Import thunk / IAT slot VA -> imported function name.
-    iat: HashMap<u64, String>,
+    pub(crate) iat: HashMap<u64, String>,
     exports: HashMap<u64, String>,
     pubs: Option<&'a Publics>,
 }
@@ -168,6 +180,7 @@ impl<'a> Image<'a> {
                 vsize: (s.virtual_size.get(LE) as u64).max(len as u64),
                 data,
                 exec: s.characteristics.get(LE).0 & 0x2000_0000 != 0,
+                write: s.characteristics.get(LE).0 & 0x8000_0000 != 0,
             });
         }
         let mut img = Image { base, end: base + size, secs, iat: HashMap::new(), exports: HashMap::new(), pubs };
@@ -225,6 +238,13 @@ impl<'a> Image<'a> {
             }
         }
         Some(img)
+    }
+
+    /// An image of one code section followed by read-only data, for tests.
+    #[cfg(test)]
+    pub(crate) fn synthetic(base: u64, code: &'a [u8], data: &'a [u8]) -> Self {
+        let sec = |va, data: &'a [u8], exec| Sec { va, vsize: 0x1000, data, exec, write: false };
+        Image { base, end: base + 0x2000, secs: vec![sec(base, code, true), sec(base + 0x1000, data, false)], iat: HashMap::new(), exports: HashMap::new(), pubs: None }
     }
 
     pub(crate) fn sec(&self, va: u64) -> Option<&Sec<'a>> {
@@ -756,13 +776,7 @@ pub fn x64_binaries(corpus: &Path) -> Result<Vec<winreg::CompFile>> {
 pub fn run(corpus: &Path, out: &Path, symbols_dir: &Path, offline: bool) -> Result<()> {
     let files = x64_binaries(corpus)?;
     eprintln!("{} x64 binaries", files.len());
-    let ords = Ordinals {
-        paths: files
-            .iter()
-            .filter_map(|f| f.path.strip_prefix("%systemroot%\\system32\\").filter(|n| !n.contains('\\')).map(|n| (n.to_string(), f.file.clone())))
-            .collect(),
-        cache: Default::default(),
-    };
+    let ords = Ordinals::system(&files);
     // Find the binaries with proxies, fetch their PDBs' publics, then decode with names.
     let found: Vec<(usize, Option<PdbRef>)> = files
         .par_iter()
@@ -882,10 +896,11 @@ fn mine(files: &[winreg::CompFile], doc: &ProxyDoc, symbols_dir: &Path, offline:
                 let ords = Ordinals { paths: HashMap::new(), cache: Default::default() };
                 let img = Image::parse(&data, &ords, None)?;
                 let mut ev = vftables::read(&pubs, |rva| img.u64(img.base + rva as u64), img.base, &targets, |g| found.contains(g));
-                // ATL COM maps say which interfaces sit at each vftable's offset, which
+                // COM maps and the QueryInterface code say which interfaces sit at each vftable's offset, which
                 // names primary vftables (`??_7CComObject<CFoo>@@6B@`) and template-base ones.
                 let seen: HashSet<(u32, String)> = ev.iter().map(|e| (e.rva, e.iid.clone())).collect();
-                for c in crate::atl::read_file(&img, &pubs) {
+                let mapped = crate::atl::mapped_scopes(&pubs);
+                for c in crate::atl::read_file(&img, &pubs).into_iter().chain(crate::qi::implementations(&img, &pubs, &mapped)) {
                     if !c.trusted(|g| best.get(g).map(|p| p.methods as usize)) {
                         continue;
                     }
