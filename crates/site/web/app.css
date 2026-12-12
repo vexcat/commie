@@ -22,7 +22,12 @@ button { font:inherit; font-size:12px; border:1px solid var(--line); background:
 .vt .m { font-weight:600; }
 .sig i { color:var(--mut); }
 .results { list-style:none; padding:0; }
-.results li { padding:.2rem 0; }
+.results li { display:flex; gap:0 1rem; align-items:baseline; padding:.2rem 0; overflow-wrap:anywhere; }
+.results code { flex:none; width:36ch; color:var(--mut); }
+@media (max-width:40rem) {
+  .results li { flex-direction:column; }
+  .results code { width:auto; }
+}
 .err { color:#c0392b; }
 .sources { color:var(--mut); font-size:13px; margin-top:2rem; }
 .ent { border-top:1px solid var(--line); margin-top:1.5rem; padding-top:.5rem; }

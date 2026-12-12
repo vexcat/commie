@@ -79,7 +79,7 @@ async function search(q) {
     const out = [];
     for (const [g, ids] of await byGuid(q)) for (const id of ids) {
       const e = await entity(id);
-      out.push({ name: e.name, kind: e.kind, url: `/g/${g}`, guid: g });
+      out.push({ name: e.name, kind: e.kind, url: `/g/${g}` });
     }
     return out;
   }
@@ -380,8 +380,10 @@ function renderGuidPage(g, es) {
 
 function renderResults(rs, q) {
   if (!rs.length) return `<p>No results for <b>${esc(q)}</b>.</p>`;
+  // GUIDs first, in a column of their own; WinRT types without one leave it empty.
+  const guid = r => (r.url.match(/^\/g\/([0-9a-f-]{36})/) || [])[1] || '';
   return `<ul class="results">${rs.map(r =>
-    `<li><a href="${esc(r.url)}">${esc(r.name)}</a> <span class="k">${esc(r.kind)}</span>${r.guid ? ` <code>${r.guid}</code>` : ''}</li>`).join('')}</ul>`;
+    `<li><code>${guid(r)}</code><span><a href="${esc(r.url)}">${esc(r.name)}</a> <span class="k">${esc(r.kind)}</span></span></li>`).join('')}</ul>`;
 }
 
 function scrollToHash() {
