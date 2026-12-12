@@ -179,7 +179,12 @@ function renderVtable(e) {
       + (dispids ? `<td class="d">${t ? dispidText(t.dispid) : ''}</td>` : '')
       + `<td class="m">${m.name ? esc(m.name) : '<span class="un">unnamed</span>'}</td><td class="sig">${sig}</td><td>${own ? '' : nameLink(m.from, e)}</td></tr>`;
   }).join('');
-  const note = e.vtable_from === 'proxy'
+  const mc = e.method_count;
+  const note = e.vtable_from === 'impl'
+    ? `<p class="note">Reconstructed from ${mc.vftables} implementing vftable${mc.vftables > 1 ? 's' : ''}: ${mc.exact
+      ? `${mc.count} methods (likely exact: some class has it alone at a non-zero offset)`
+      : `at most ${mc.count} methods (an upper bound: the shortest implementing vftable)`}. Method names and C++ types come from the implementing functions' PDB symbols where at least two thirds agree.</p>`
+    : e.vtable_from === 'proxy'
     ? '<p class="note">Reconstructed from the proxy/stub. Method names come from PDB symbols (vftables of implementing classes, <code>[call_as]</code> proxies) where those exist; parameter types are the implementation\'s C++ types for such methods, and NDR wire types otherwise.</p>' : '';
   return `<h3>Vtable</h3>${note}<table class="vt"><thead><tr><th>Slot</th><th>x64</th><th>x86</th>${dispids ? '<th>DISPID</th>' : ''}<th>Method</th><th>Signature</th><th>From</th></tr></thead><tbody>${rows}</tbody></table>`;
 }

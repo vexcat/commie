@@ -32,6 +32,8 @@ pub struct Mined {
 /// One vftable's reading of one interface.
 pub struct Evidence {
     pub iid: String,
+    /// The vftable read (one vftable votes once per interface).
+    pub rva: u32,
     /// Per slot: the (decorated) symbol chosen for it, if unambiguous.
     pub slots: Vec<Option<String>>,
 }
@@ -50,11 +52,13 @@ pub(crate) fn vftable_target(sym: &str) -> Option<(String, &str)> {
     let last = tail.strip_suffix("@@").unwrap_or(tail).rsplit("@@").next()?;
     let mut parts: Vec<&str> = last.split('@').collect();
     parts.reverse();
-    if parts.first() == Some(&"ABI") {
-        parts.remove(0);
-    }
     if parts.iter().any(|p| p.is_empty() || p.starts_with(|c: char| c.is_ascii_digit())) {
         return None;
+    }
+    // Dotted, as proxies name WinRT interfaces (`Windows.Foo.IBar`); implementations
+    // may drop the `ABI` namespace.
+    if parts.first() == Some(&"ABI") {
+        parts.remove(0);
     }
     Some((parts.join("."), class))
 }
@@ -131,7 +135,7 @@ pub fn read(pubs: &Publics, read_u64: impl Fn(u32) -> Option<u64>, base: u64, ta
         if slots.len() < 3 || !(is(0, "QueryInterface") && is(1, "AddRef") && is(2, "Release")) {
             continue;
         }
-        out.push(Evidence { iid, slots });
+        out.push(Evidence { iid, rva, slots });
     }
     out
 }

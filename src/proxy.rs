@@ -881,7 +881,36 @@ fn mine(files: &[winreg::CompFile], doc: &ProxyDoc, symbols_dir: &Path, offline:
                 let data = fs::read(&files[*i].file).ok()?;
                 let ords = Ordinals { paths: HashMap::new(), cache: Default::default() };
                 let img = Image::parse(&data, &ords, None)?;
-                Some(vftables::read(&pubs, |rva| img.u64(img.base + rva as u64), img.base, &targets, |g| found.contains(g)))
+                let mut ev = vftables::read(&pubs, |rva| img.u64(img.base + rva as u64), img.base, &targets, |g| found.contains(g));
+                // ATL COM maps say which interfaces sit at each vftable's offset, which
+                // names primary vftables (`??_7CComObject<CFoo>@@6B@`) and template-base ones.
+                let seen: HashSet<(u32, String)> = ev.iter().map(|e| (e.rva, e.iid.clone())).collect();
+                for c in crate::atl::read_file(&img, &pubs) {
+                    if !c.trusted(|g| best.get(g).map(|p| p.methods as usize)) {
+                        continue;
+                    }
+                    for v in &c.vftables {
+                        let Some(off) = v.offset else { continue };
+                        // Several vftables claiming this offset: only the one vftable_at picks.
+                        if !c.vftable_at(off, &[]).is_some_and(|w| std::ptr::eq(w, v)) {
+                            continue;
+                        }
+                        let qi = v.raw.first().and_then(|s| s.as_deref()).and_then(vftables::method_of).is_some_and(|m| m.0 == "QueryInterface");
+                        if !qi {
+                            continue;
+                        }
+                        for e in c.entries.iter().filter(|e| e.kind == "simple" && e.offset == Some(off)) {
+                            let Some(iid) = &e.iid else { continue };
+                            let Some(p) = best.get(iid.as_str()) else { continue };
+                            let n = p.methods as usize;
+                            if v.raw.len() < n || seen.contains(&(v.rva, iid.clone())) {
+                                continue;
+                            }
+                            ev.push(vftables::Evidence { iid: iid.clone(), rva: v.rva, slots: v.raw[..n].to_vec() });
+                        }
+                    }
+                }
+                Some(ev)
             })();
             ev.unwrap_or_default()
         })

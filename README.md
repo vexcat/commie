@@ -213,8 +213,11 @@ merged into servers) and writes them to `out/proxy.json`.
   * A function that sits in several slots was folded with others, so it doesn't vote.
   * A slot's C++ signature must fit its NDR procedure: the same parameter count, and the same
     pointer depth where the wire type is a scalar.
+  * ATL COM maps add votes. They say which interfaces sit at each vftable's offset (see
+    `win-impl`), which also covers primary vftables (`??_7CComObject<CFoo>@@6B@`) and vftables
+    named for template bases (`IDispatchImpl<IFoo,…>`). Each vftable votes once per interface.
   * A name needs over two thirds of the votes of all vftables for the interface.
-  * On interfaces that SDK headers also describe, 9,961 of 9,973 names chosen this way match
+  * On interfaces that SDK headers also describe, 13,879 of 13,886 names chosen this way match
     the headers. The misses are mostly implementation-side wrappers (IMFTransform slots
     implemented by `MFTProcessOutput`, ...).
 
@@ -248,11 +251,22 @@ Reads ATL classes out of the x64 binaries whose PDB publics are cached, into `ou
   look like a map (IID pointers outside data, functions outside code) is dropped.
 * **CLSIDs:** `OBJECT_ENTRY_AUTO`'s `__objMap_CFoo` starts with a pointer to the CLSID.
 * **Method implementations:** ATL classes are `ATL_NO_VTABLE`, so the vftables are those of
-  `CComObject<CFoo>` (or another ATL wrapper), keyed by decorated scope. Slot 0's QueryInterface
-  adjustor thunk (`adjustor{32}`, decorated `WCA@`) gives the offset of each vftable's subobject,
-  which pairs it with the COM map entries at that offset. Each slot is named after its function.
-  A function in several slots of one vftable was folded, so it is shown as unknown.
-  * On interfaces with SDK vtables, 11,072 of 11,088 named implementing functions have the
+  `CComObject<CFoo>` (or another ATL wrapper whose layout is the class's: not
+  `CComPolyObject`), keyed by decorated scope.
+  * Slot 0's QueryInterface adjustor thunk (`adjustor{32}`, decorated `WCA@`; only the
+    owner's own QueryInterface counts) gives each vftable's subobject offset. That offset is
+    relative to the first base declaring QueryInterface, which isn't at 0 when a class
+    derives from something else first (`CAxHostWindow` from `CWindowImpl`). The shift that
+    lines up more COM map offsets with vftables (0, or lowest map offset minus lowest
+    vftable offset) is applied.
+  * A vftable pairs with the COM map entries at its offset. Where several vftables claim
+    one offset, the one named for an interface there wins, else the primary one at 0.
+  * A vftable ends at the next public symbol, at the first slot that isn't a code pointer,
+    at a slot holding another QueryInterface, or at a deleting destructor past slot 3. A
+    destructor at slot 3 is the interface's own: some interfaces are C++ abstract classes.
+  * Each slot is named after its function. A function in several slots of one vftable was
+    folded, so it is shown as unknown.
+  * On interfaces with SDK vtables, 22,045 of 22,073 named implementing functions have the
     slot's method name. The rest are folded functions that kept one other name.
 
 What `build` does with it:
@@ -262,6 +276,21 @@ What `build` does with it:
   interface's methods. Classes with a CLSID no other source knows become coclass entities.
 * Interfaces get an **ATL implementations** table: the ATL classes whose COM maps list them
   (first 300).
+* Interfaces without a vtable from any other source (COM-map-only, registry-only) get one
+  from their implementing vftables.
+  * Classes are used only if every interface of known length in their map pairs with a
+    vftable at least that long.
+  * The method count is the shortest implementing vftable. It is shown as likely exact when
+    some class has the interface alone at a non-zero offset: only the primary vftable carries
+    a class's own virtual functions. Otherwise it is an upper bound.
+  * On interfaces of known length, likely-exact counts are right 565 times in 571; upper
+    bounds are exact 904 times in 1,550.
+  * The base is the longest known interface listed at the same offset. Methods are named
+    when two thirds of the implementing functions agree, with C++ types from their
+    decorated names.
+* IIDs only COM maps know become interfaces of their own. Each is named by the binary's
+  `IID_IFoo` symbol, else by the vftable at the entry's offset when it is the only entry
+  there and named like an interface (`IFoo`, `Ns::IFoo`), else `IID {…}`.
 
 ## Site data (`out/site/data`, all `*.json.gz` except `meta.json`)
 

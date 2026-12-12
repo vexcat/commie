@@ -47,11 +47,42 @@ pub struct AtlClass {
     pub vftables: Vec<Vft>,
 }
 
+impl AtlClass {
+    /// Whether the COM map fits the vftables: every interface of known length (`len_of`)
+    /// pairs with a vftable at least that long (a safety net for offsets we got wrong).
+    pub fn trusted(&self, len_of: impl Fn(&str) -> Option<usize>) -> bool {
+        self.entries.iter().filter(|e| e.kind == "simple").all(|e| {
+            match (e.iid.as_deref().and_then(&len_of), e.offset.and_then(|o| self.vftable_at(o, &[]))) {
+                (Some(l), Some(v)) => v.raw.len() >= l,
+                _ => true,
+            }
+        })
+    }
+
+    /// The vftable of the subobject at `offset`: the only one there, else the one named for
+    /// an interface found there (`names`), else the primary vftable at offset 0.
+    pub fn vftable_at(&self, offset: u64, names: &[&str]) -> Option<&Vft> {
+        let here: Vec<&Vft> = self.vftables.iter().filter(|v| v.offset == Some(offset)).collect();
+        match here.as_slice() {
+            [one] => Some(*one),
+            [] => None,
+            many => many
+                .iter()
+                .find(|v| v.for_.as_deref().is_some_and(|f| names.contains(&f)))
+                .or_else(|| (offset == 0).then(|| many.iter().find(|v| v.for_.is_none())).flatten())
+                .copied(),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Entry {
     /// `None` for blind aggregation and chain entries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iid: Option<String>,
+    /// The IID's own symbol (`IID_IFoo` -> `IFoo`), when the binary has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iid_name: Option<String>,
     /// `simple` (offset into the object), `aggregate`, `blind_aggregate`, `tear_off`,
     /// `cached_tear_off`, `break`, `no_interface`, `func` (`handler`), `unknown`.
     pub kind: String,
@@ -74,6 +105,15 @@ pub struct Vft {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<u64>,
     pub slots: Vec<Option<String>>,
+    /// The slots' decorated symbols (C++ signatures; method names for `win-proxy`).
+    #[serde(default)]
+    pub raw: Vec<Option<String>>,
+    /// Code pointers from the vftable's start, ignoring where it ends (an upper bound).
+    #[serde(default)]
+    pub bound: u32,
+    /// The vftable's RVA (one vftable votes once per interface).
+    #[serde(skip)]
+    pub rva: u32,
 }
 
 fn name_only(sym: &str) -> Option<String> {
@@ -99,20 +139,33 @@ fn map_class(sym: &str) -> Option<(String, String)> {
 }
 
 /// Demangled function name for a vftable slot / handler (`CFoo::Bar`).
-fn func_name(names: &[String], class_scope: Option<&str>) -> Option<String> {
+/// The symbol naming a function: the only one at its address, or the only one of the class.
+fn pick_sym<'a>(names: &'a [String], class_scope: Option<&str>) -> Option<&'a String> {
+    // Deleting destructors (`??_G`/`??_E` of the same class share an address).
+    if !names.is_empty() && names.iter().all(|n| n.starts_with("??_G") || n.starts_with("??_E")) {
+        return names.iter().find(|n| n.starts_with("??_G")).or(names.first());
+    }
     let ms: Vec<&String> = names.iter().filter(|n| method_of(n).is_some() || !n.starts_with('?')).collect();
-    let pick = match ms.as_slice() {
-        [one] => *one,
-        [] => return None,
+    match ms.as_slice() {
+        [one] => Some(*one),
+        [] => None,
         many => {
             let scope = class_scope?;
             let own: Vec<&&String> = many.iter().filter(|n| method_of(n).is_some_and(|(_, rest)| rest.starts_with(scope))).collect();
             match own.as_slice() {
-                [one] => **one,
-                _ => return None,
+                [one] => Some(**one),
+                _ => None,
             }
         }
-    };
+    }
+}
+
+fn func_name(names: &[String], class_scope: Option<&str>) -> Option<String> {
+    readable(pick_sym(names, class_scope)?)
+}
+
+/// `CFoo::Bar` for a decorated function name.
+fn readable(pick: &String) -> Option<String> {
     if !pick.starts_with('?') {
         return Some(pick.clone());
     }
@@ -125,8 +178,12 @@ fn func_name(names: &[String], class_scope: Option<&str>) -> Option<String> {
         };
         return Some(format!("{class}::{m}"));
     };
-    // `[thunk]:CFoo::Bar`adjustor{8}'` -> `CFoo::Bar`
+    // `[thunk]:CFoo::Bar`adjustor{8}'` -> `CFoo::Bar`; deleting destructors keep their
+    // `CFoo::`scalar deleting dtor'` spelling.
     let n = n.strip_prefix("[thunk]:").unwrap_or(&n);
+    if pick.starts_with("??_G") || pick.starts_with("??_E") {
+        return Some(n.trim().to_string());
+    }
     Some(n.split('`').next().unwrap_or(n).trim().to_string())
 }
 
@@ -171,46 +228,68 @@ fn adjustor(sym: &str) -> Option<u64> {
 }
 
 /// Where the subobject a vftable at `rva` belongs to sits: from slot 0's QueryInterface.
-fn subobject_offset(img: &Image, pubs: &Publics, rva: u32) -> Option<u64> {
+/// Only the owner's own QueryInterface counts: an adjustor is relative to the class that
+/// overrides QueryInterface, which is the object only when it is the vftable's owner.
+fn subobject_offset(img: &Image, pubs: &Publics, rva: u32, owner: &str) -> Option<u64> {
     let f = img.u64(img.base + rva as u64)?.checked_sub(img.base)?;
-    let mut offs = pubs.names(u32::try_from(f).ok()?).iter().filter(|n| method_of(n).is_some_and(|m| m.0 == "QueryInterface")).filter_map(|n| adjustor(n));
+    let mut offs = pubs
+        .names(u32::try_from(f).ok()?)
+        .iter()
+        .filter(|n| method_of(n).is_some_and(|(m, rest)| m == "QueryInterface" && rest.starts_with(owner) && rest[owner.len()..].starts_with(['Q', 'U', 'E', 'M', 'A', 'I', 'G', 'H', 'O', 'P', 'W', 'X'])))
+        .filter_map(|n| adjustor(n));
     let first = offs.next()?;
     offs.all(|o| o == first).then_some(first)
 }
 
-/// Functions a vftable at `rva` holds, up to the next symbol or a non-function.
-fn read_vftable(img: &Image, pubs: &Publics, rva: u32, scope: &str, starts: &std::collections::BTreeSet<u32>) -> Vec<Option<String>> {
+/// Decorated names of the functions a vftable at `rva` holds, and how many code pointers
+/// follow its start at all (an upper bound on its length).
+///
+/// The vftable ends at the next public symbol, the first slot that isn't a code pointer, a
+/// slot holding another QueryInterface (an unnamed vftable that follows), or a virtual
+/// destructor (`??_G`/`??_E`) past slot 3: a class's own virtual functions follow the
+/// interface's. A destructor at slot 3 is the interface's own (C++ abstract classes
+/// used as interfaces declare one first).
+fn read_vftable(img: &Image, pubs: &Publics, rva: u32, scope: &str, starts: &std::collections::BTreeSet<u32>) -> (Vec<Option<String>>, u32) {
     let end = starts.range(rva + 1..).next().copied().unwrap_or(u32::MAX);
+    let code_at = |k: u32| -> Option<u32> {
+        let f = img.u64(img.base + (rva + 8 * k) as u64)?;
+        (img.inside(f) && img.sec(f).is_some_and(|s| s.exec)).then(|| (f - img.base) as u32)
+    };
+    let bound = (0..4096u32).take_while(|&k| code_at(k).is_some()).count() as u32;
     let mut addrs = Vec::new();
-    for k in 0..1024u32 {
-        let at = rva + 8 * k;
-        if at >= end {
+    for k in 0..bound {
+        if rva + 8 * k >= end {
             break;
         }
-        let Some(f) = img.u64(img.base + at as u64) else { break };
-        let in_code = img.inside(f) && img.sec(f).is_some_and(|s| s.exec);
-        if !in_code {
+        let a = code_at(k).unwrap();
+        let names = pubs.names(a);
+        // Only if every name says so: trivial functions get folded with anything.
+        let qi = !names.is_empty() && names.iter().all(|n| method_of(n).is_some_and(|m| m.0 == "QueryInterface"));
+        let dtor = !names.is_empty() && names.iter().all(|n| n.starts_with("??_G") || n.starts_with("??_E"));
+        if (k > 0 && qi) || (k > 3 && dtor) {
             break;
         }
-        addrs.push((f - img.base) as u32);
+        addrs.push(a);
     }
     // A function in several slots was folded with others: its name fits at most one.
     let mut uses: HashMap<u32, u32> = HashMap::new();
     for a in &addrs {
         *uses.entry(*a).or_default() += 1;
     }
-    addrs.iter().enumerate().map(|(k, a)| if k >= 3 && uses[a] > 1 { None } else { func_name(pubs.names(*a), Some(scope)) }).collect()
+    let slots = addrs.iter().enumerate().map(|(k, a)| if k >= 3 && uses[a] > 1 { None } else { pick_sym(pubs.names(*a), Some(scope)).cloned() }).collect();
+    (slots, bound)
 }
 
 /// ATL's object wrappers, in order of preference.
-const WRAPPERS: [&str; 9] = [
+/// (Not CComPolyObject / CComAggObject: they hold the class as a CComContainedObject<T>
+/// member, so their own vftables don't follow the class's layout.)
+const WRAPPERS: [&str; 8] = [
     "CComObject",
     "CComObjectNoLock",
     "CComObjectCached",
     "CComObjectGlobal",
     "CComObjectStack",
     "CComObjectStackEx",
-    "CComPolyObject",
     "CComContainedObject",
     "CComTearOffObject",
 ];
@@ -250,7 +329,15 @@ impl Ctx<'_, '_> {
             va += 24;
             let iid = (piid != 0).then(|| img.guid(piid)).flatten();
             let fname = (func != 1).then(|| self.sym_at(func).iter().find_map(|n| method_of(n).map(|m| m.0.to_string()))).flatten();
-            let mut e = Entry { iid, kind: "unknown".into(), offset: None, handler: None, via: via.map(String::from) };
+            let iid_name = (piid != 0)
+                .then(|| {
+                    self.sym_at(piid).iter().find_map(|n| {
+                        let n = n.strip_prefix('?').map(|m| m.split('@').next().unwrap_or(m)).unwrap_or(n);
+                        n.strip_prefix("IID_").filter(|x| !x.is_empty()).map(String::from)
+                    })
+                })
+                .flatten();
+            let mut e = Entry { iid, iid_name, kind: "unknown".into(), offset: None, handler: None, via: via.map(String::from) };
             match (func, fname.as_deref()) {
                 (1, _) => {
                     e.kind = "simple".into();
@@ -283,7 +370,7 @@ impl Ctx<'_, '_> {
     }
 }
 
-fn read_file(img: &Image, pubs: &Publics) -> Vec<AtlClass> {
+pub(crate) fn read_file(img: &Image, pubs: &Publics) -> Vec<AtlClass> {
     // Every public symbol address, to bound vftables.
     let starts: std::collections::BTreeSet<u32> = pubs.by_rva.keys().copied().collect();
     let mut maps: BTreeMap<String, (u32, String)> = BTreeMap::new();
@@ -303,8 +390,9 @@ fn read_file(img: &Image, pubs: &Publics) -> Vec<AtlClass> {
                     let owner = Some(s[..i + 2].to_string());
                     let d = name_only(n);
                     // `{for `IFoo'}` (dotted for WinRT), or a template base spelled as demangled.
+                    // C++ spelling (`Ns::IFoo`), dotted only for WinRT ABI types.
                     let target = crate::vftables::vftable_target(n)
-                        .map(|t| t.0)
+                        .map(|t| if n.contains("@ABI@@") { t.0 } else { t.0.replace('.', "::") })
                         .or_else(|| d.as_deref().and_then(|d| d.split_once("{for `")).map(|(_, r)| r.trim_end_matches("'}").to_string()));
                     if let Some(owner) = owner {
                         vfts.entry(owner).or_default().push((target, rva));
@@ -330,16 +418,37 @@ fn read_file(img: &Image, pubs: &Publics) -> Vec<AtlClass> {
             .iter()
             .flat_map(|w| [format!("?${w}@V{scope}@ATL@@"), format!("?${w}@U{scope}@ATL@@")])
             .find(|o| vfts.contains_key(o));
-        let mut vftables = Vec::new();
+        let mut vftables: Vec<Vft> = Vec::new();
         for owner in wrapper.iter().chain(std::iter::once(scope)) {
             let mut v: Vec<Vft> = vfts
                 .get(owner)
                 .into_iter()
                 .flatten()
-                .map(|(t, rva)| Vft { for_: t.clone(), offset: subobject_offset(img, pubs, *rva), slots: read_vftable(img, pubs, *rva, scope, &starts) })
+                .map(|(t, rva)| {
+                    let (raw, bound) = read_vftable(img, pubs, *rva, scope, &starts);
+                    Vft { for_: t.clone(), offset: subobject_offset(img, pubs, *rva, owner), slots: raw.iter().map(|s| s.as_ref().and_then(readable)).collect(), raw, bound, rva: *rva }
+                })
                 .collect();
             v.sort_by(|a, b| a.for_.cmp(&b.for_));
             vftables.extend(v);
+        }
+        // Adjustors are relative to the first base that declares QueryInterface, which sits
+        // at offset 0 only when the class's first polymorphic base is an interface
+        // (CAxHostWindow derives from CWindowImpl first). The lowest COM map offset is that
+        // base's.
+        // base's, unless that base isn't in the map: keep whichever shift lines more map
+        // offsets up with vftables.
+        let map_offs: std::collections::BTreeSet<u64> = entries.iter().filter(|e| e.kind == "simple").filter_map(|e| e.offset).collect();
+        let vft_offs: Vec<u64> = vftables.iter().filter_map(|v| v.offset).collect();
+        if let (Some(&m), Some(&v)) = (map_offs.first(), vft_offs.iter().min()) {
+            let hits = |d: u64| vft_offs.iter().filter(|&&o| map_offs.contains(&(o + d))).count();
+            if m > v && hits(m - v) > hits(0) {
+                for t in &mut vftables {
+                    if let Some(o) = &mut t.offset {
+                        *o += m - v;
+                    }
+                }
+            }
         }
         out.push(AtlClass { name: class.clone(), clsid: objmap.get(short).cloned(), entries, vftables });
     }

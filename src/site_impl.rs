@@ -6,8 +6,8 @@
 //! implementing each interface's methods where the class's vftable is known.
 //! Interfaces get `atl_implementers`: the ATL classes whose COM map lists them.
 
-use crate::atl::{AtlClass, ImplDoc, Vft};
-use crate::site::Entity;
+use crate::atl::ImplDoc;
+use crate::site::{Entity, slot};
 use crate::winreg::WinReg;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -39,16 +39,6 @@ fn add_source(e: &mut Entity, s: &str) {
     }
 }
 
-/// The vftable at `offset` of the object.
-fn vftable_for<'a>(c: &'a AtlClass, offset: u64, names_at: &[&str]) -> Option<&'a Vft> {
-    // Subobject offset (from the QueryInterface adjustor thunk) first; the wrapper's
-    // vftables come first in the list.
-    c.vftables
-        .iter()
-        .find(|v| v.offset == Some(offset))
-        .or_else(|| c.vftables.iter().find(|v| v.for_.as_deref().is_some_and(|f| names_at.contains(&f))))
-}
-
 pub fn merge(doc: &ImplDoc, wr: &WinReg, ents: &mut Vec<Entity>, by_guid: &mut HashMap<String, usize>, by_name: &mut HashMap<String, usize>) {
     let source = format!("win:{}", wr.build);
     let comp_idx: HashMap<&str, u32> = wr.components.iter().enumerate().map(|(i, c)| (c.id.as_str(), i as u32)).collect();
@@ -65,6 +55,52 @@ pub fn merge(doc: &ImplDoc, wr: &WinReg, ents: &mut Vec<Entity>, by_guid: &mut H
             _ => {}
         }
     }
+    // IIDs in COM maps that nothing else describes become interfaces, named by the
+    // binary's `IID_` symbol, else by the vftable at the entry's offset when it is the
+    // only entry there.
+    let mut found: BTreeMap<&str, BTreeMap<String, u32>> = BTreeMap::new();
+    for c in doc.files.iter().flat_map(|f| &f.classes) {
+        let mut per_off: HashMap<u64, u32> = HashMap::new();
+        for e in &c.entries {
+            if let (Some(o), "simple") = (e.offset, e.kind.as_str()) {
+                *per_off.entry(o).or_default() += 1;
+            }
+        }
+        for e in &c.entries {
+            let Some(g) = e.iid.as_deref().filter(|g| !iface.contains_key(*g)) else { continue };
+            let names = found.entry(g).or_default();
+            let vname = e
+                .offset
+                .filter(|o| e.kind == "simple" && per_off.get(o) == Some(&1))
+                .and_then(|o| c.vftable_at(o, &[]))
+                .and_then(|v| v.for_.clone())
+                .filter(|n| {
+                    // An interface name (`IFoo`, `Ns::IFoo`), not a template or a base class.
+                    let last = n.rsplit([':', '.']).next().unwrap_or(n);
+                    !n.contains(['<', ' ']) && last.len() > 1 && last.starts_with('I') && last[1..].starts_with(|c: char| c.is_ascii_uppercase())
+                });
+            // Weights: an IID symbol beats a vftable name.
+            if let Some(n) = &e.iid_name {
+                *names.entry(n.clone()).or_default() += 2;
+            } else if let Some(n) = vname {
+                *names.entry(n).or_default() += 1;
+            }
+        }
+    }
+    let mut new_ifaces = 0;
+    for (g, names) in found {
+        let name = names.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0))).map(|x| x.0);
+        let mut e = Entity::new("interface", name.unwrap_or_else(|| format!("IID {{{}}}", g.to_ascii_uppercase())));
+        e.guid = Some(g.to_string());
+        e.body.insert("sources".into(), json!([source]));
+        let i = ents.len();
+        by_guid.entry(g.to_string()).or_insert(i);
+        by_name.entry(e.name.clone()).or_insert(i);
+        iface.insert(g.to_string(), i);
+        ents.push(e);
+        new_ifaces += 1;
+    }
+
     // Names an interface may be spelled with in a vftable symbol (C++ / ABI / dotted),
     // and its vtable length.
     let spell: HashMap<usize, Vec<String>> = iface
@@ -114,7 +150,7 @@ pub fn merge(doc: &ImplDoc, wr: &WinReg, ents: &mut Vec<Entity>, by_guid: &mut H
                 let ii = e.iid.as_ref().and_then(|g| iface.get(g)).copied();
                 if let (Some(off), "simple", Some(ii)) = (e.offset, e.kind.as_str(), ii) {
                     let names: Vec<&str> = at.get(&off).map(|v| v.iter().map(String::as_str).collect()).unwrap_or_default();
-                    if let Some(v) = vftable_for(c, off, &names) {
+                    if let Some(v) = c.vftable_at(off, &names) {
                         let n = vt_len(ii).unwrap_or(v.slots.len()).min(v.slots.len());
                         // IUnknown's slots are the wrapper's; the rest are the class's own.
                         if n > 3 {
@@ -166,6 +202,7 @@ pub fn merge(doc: &ImplDoc, wr: &WinReg, ents: &mut Vec<Entity>, by_guid: &mut H
             e.aliases.push(rows[0].class.to_string());
         }
     }
+    let (built, exact) = vtables(doc, ents, &iface, &vtl);
     let n_ifaces = implementers.len();
     for (i, mut list) in implementers {
         list.sort_by(|a, b| (a["clsid"].is_null(), a["class"].as_str(), a["file"].as_str()).cmp(&(b["clsid"].is_null(), b["class"].as_str(), b["file"].as_str())));
@@ -175,5 +212,130 @@ pub fn merge(doc: &ImplDoc, wr: &WinReg, ents: &mut Vec<Entity>, by_guid: &mut H
         list.truncate(MAX_IMPLEMENTERS);
         e.body.insert("atl_implementers".into(), json!(list));
     }
-    eprintln!("ATL: {classes} classes; {n_atl} coclasses ({created} created), {n_ifaces} interfaces with implementers, {with_impl} COM map entries with method implementations");
+    eprintln!("ATL: {classes} classes; {new_ifaces} interfaces created, {built} vtables built ({exact} likely exact); {n_atl} coclasses ({created} created), {n_ifaces} interfaces with implementers, {with_impl} COM map entries with method implementations");
+}
+
+/// Vtables for interfaces nothing else describes, from implementing classes' vftables.
+///
+/// Each class whose COM map lists the interface pairs it with the vftable at its offset.
+/// A class is trusted only if every interface of known length in its map pairs with a
+/// vftable at least that long.
+/// The method count is the shortest such vftable. It is likely exact when some class has
+/// the interface alone at a non-zero offset (only the primary vftable carries a class's own
+/// virtual functions), else an upper bound. The base is the longest known interface listed
+/// at the same offset; method names are voted (two thirds) from the implementing functions.
+fn vtables(doc: &ImplDoc, ents: &mut [Entity], iface: &HashMap<String, usize>, vtl: &HashMap<usize, usize>) -> (usize, usize) {
+    use crate::vftables::{method_of, signature};
+    struct Pairing<'a> {
+        len: usize,
+        alone: bool,
+        raw: &'a [Option<String>],
+        base: Option<usize>,
+    }
+    let mut pairs: BTreeMap<usize, Vec<Pairing>> = BTreeMap::new();
+    for c in doc.files.iter().flat_map(|f| &f.classes) {
+        let simple: Vec<_> = c.entries.iter().filter(|e| e.kind == "simple" && e.offset.is_some()).collect();
+        let at = |o: u64| c.vftable_at(o, &[]);
+        if !c.trusted(|g| iface.get(g).and_then(|i| vtl.get(i)).copied()) {
+            continue;
+        }
+        for e in &simple {
+            let (o, Some(i)) = (e.offset.unwrap(), e.iid.as_ref().and_then(|g| iface.get(g)).copied()) else { continue };
+            if ents[i].body.contains_key("vtable") {
+                continue;
+            }
+            let Some(v) = at(o) else { continue };
+            let qi = v.raw.first().and_then(|s| s.as_deref()).and_then(method_of).is_some_and(|m| m.0 == "QueryInterface");
+            if !qi || v.raw.len() < 3 {
+                continue;
+            }
+            // Known interfaces at the same offset are bases (one vptr, one chain).
+            let base = simple
+                .iter()
+                .filter(|x| x.offset == Some(o))
+                .filter_map(|x| x.iid.as_ref().and_then(|g| iface.get(g)).copied())
+                .filter(|j| *j != i)
+                .filter_map(|j| Some((j, *vtl.get(&j)?)))
+                .filter(|(_, l)| *l < v.raw.len())
+                .max_by_key(|(_, l)| *l)
+                .map(|(j, _)| j);
+            let alone = o > 0 && simple.iter().filter(|x| x.offset == Some(o)).count() == 1;
+            pairs.entry(i).or_default().push(Pairing { len: v.raw.len(), alone, raw: &v.raw, base });
+        }
+    }
+    let unknown_vt: Option<Vec<Value>> = iface
+        .get("00000000-0000-0000-c000-000000000046")
+        .and_then(|&i| ents[i].body.get("vtable"))
+        .and_then(Value::as_array)
+        .cloned();
+    let (mut built, mut exact_n) = (0, 0);
+    for (i, ps) in pairs {
+        let n = ps.iter().map(|p| p.len).min().unwrap();
+        let exact = ps.iter().any(|p| p.alone);
+        // The base most pairings agree on (all bases are prefixes; take the longest common).
+        let base = ps.iter().filter_map(|p| p.base).filter(|b| vtl.get(b).is_some_and(|&l| l <= n)).max_by_key(|b| vtl[b]);
+        let mut vt: Vec<Value> = match base {
+            Some(b) => ents[b].body.get("vtable").and_then(Value::as_array).cloned().unwrap_or_default(),
+            None => unknown_vt.clone().unwrap_or_default(),
+        };
+        vt.truncate(n);
+        let name = ents[i].name.clone();
+        let mut methods = Vec::new();
+        for k in vt.len()..n {
+            let mut votes: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+            for p in &ps {
+                if let Some(sym) = p.raw.get(k).and_then(|s| s.as_deref()) {
+                    if let Some((m, _)) = method_of(sym) {
+                        votes.entry(m).or_default().push(sym);
+                    }
+                }
+            }
+            let of: usize = votes.values().map(Vec::len).sum();
+            let winner = votes.iter().max_by_key(|(_, v)| v.len()).filter(|(_, v)| v.len() * 3 > of * 2);
+            let mut s = match winner {
+                Some((m, syms)) => {
+                    let sig = syms.iter().find_map(|s| signature(s, m));
+                    let (ret, params) = sig.map(|(r, p)| (if r == "long" { "HRESULT".to_string() } else { r }, p)).unwrap_or(("?".into(), vec![]));
+                    methods.push(m.to_string());
+                    let mut s = slot(m, k as u32 * 8, &name, &ret, params.iter().map(|p| json!(p)).collect());
+                    s["named"] = json!({"votes": syms.len(), "of": of});
+                    s["cpp"] = json!(true);
+                    s
+                }
+                // The interface's own virtual destructor (a C++ abstract class): its deleting
+                // destructor, `void* (unsigned int flags)`.
+                None if {
+                    let syms: Vec<&str> = ps.iter().filter_map(|p| p.raw.get(k).and_then(|s| s.as_deref())).collect();
+                    !syms.is_empty() && syms.iter().all(|s| s.starts_with("??_G") || s.starts_with("??_E"))
+                } =>
+                {
+                    let short = name.rsplit(['.', ':']).next().unwrap_or(&name);
+                    let mut s = slot(&format!("~{short}"), k as u32 * 8, &name, "void*", vec![json!("unsigned int")]);
+                    s["dtor"] = json!(true);
+                    s
+                }
+                None => slot("", k as u32 * 8, &name, "?", vec![]),
+            };
+            s["impl_only"] = json!(true);
+            vt.push(s);
+        }
+        let base_info = base.map(|b| (ents[b].name.clone(), ents[b].guid.clone()));
+        let e = &mut ents[i];
+        if let Some((bn, bg)) = base_info {
+            e.body.insert("bases".into(), json!([bn]));
+            e.links.push(bn.clone());
+            if let Some(g) = bg {
+                e.exact.insert(bn, g);
+            }
+        }
+        e.body.insert("vtable".into(), json!(vt));
+        e.body.insert("vtable_from".into(), json!("impl"));
+        e.body.insert("method_count".into(), json!({"count": n, "exact": exact, "vftables": ps.len()}));
+        e.methods.extend(methods);
+        built += 1;
+        if exact {
+            exact_n += 1;
+        }
+    }
+    (built, exact_n)
 }
