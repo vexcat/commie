@@ -1,11 +1,12 @@
 //! The site: one JSON record per item with a page ([`pages`]), the indexes the client searches
-//! ([`index`]), and the static files around them, ready to publish.
+//! ([`index`]), the sitemap ([`sitemap`]), and the static files around them, ready to publish. The
+//! worker (`worker/`) makes HTML pages of the records.
 //!
 //! Everything shown was decided by the merge. Here vtables are flattened, lists are turned
 //! around (an interface's implementers) and cut to what a page can show.
 //!
 //! Layout under `<out>/data/`, all gzip'd JSON except `meta.json`:
-//!   meta.json      counts, batch boundaries, chunk sizes
+//!   meta.json      counts, batch boundaries, chunk sizes, where the site is published
 //!   e/<n>          item records, ids batch_starts[n]..
 //!   c/<n>          name catalog chunks: [[name, kind, url], ...]
 //!   g/<xx>         GUID -> [id, ...], xx = first 2 hex digits
@@ -14,6 +15,7 @@
 mod index;
 mod output;
 mod pages;
+mod sitemap;
 
 use anyhow::Result;
 use commie_merge::catalog::{Catalog, Item, Kind};
@@ -22,7 +24,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Static files, as the repository has them.
-const STATIC: [(&str, &str); 2] = [("app.js", include_str!("../web/app.js")), ("app.css", include_str!("../web/app.css"))];
+const STATIC: [(&str, &str); 3] =
+    [("app.js", include_str!("../web/app.js")), ("common.js", include_str!("../web/common.js")), ("app.css", include_str!("../web/app.css"))];
 
 /// Canonical URL: `/g/<guid>`, or `/winrt/<name>` for WinRT types without a GUID (runtime classes
 /// are identified by name). Anything else without a GUID gets no page.
@@ -49,7 +52,9 @@ impl<'a> Pages<'a> {
     }
 }
 
-pub fn run(catalog: &Path, out: &Path) -> Result<()> {
+/// `url` is where the site will be published (`https://host`), for what has to be absolute.
+pub fn run(catalog: &Path, out: &Path, url: Option<&str>) -> Result<()> {
+    let origin = url.map(sitemap::origin).transpose()?;
     let catalog: Catalog = commie_core::load(catalog)?;
     let urls: Vec<Option<String>> = catalog.items.iter().map(href).collect();
     let items = (0..urls.len() as u32).filter(|&i| urls[i as usize].is_some()).collect();
@@ -72,6 +77,7 @@ pub fn run(catalog: &Path, out: &Path) -> Result<()> {
         "counts": counts,
         "batch_starts": batch_starts,
         "catalog_chunk": index::CATALOG_CHUNK,
+        "url": origin,
     });
     w.plain("meta.json", &meta)?;
     let data = out.join("data");
@@ -83,6 +89,7 @@ pub fn run(catalog: &Path, out: &Path) -> Result<()> {
     for (name, text) in STATIC {
         std::fs::write(out.join("static").join(name), text)?;
     }
+    sitemap::write(out, origin, pages.iter().map(|(_, _, url)| url).collect())?;
     eprintln!("{names} names; {} data files, {:.1} MiB compressed", w.files, w.bytes as f64 / 1048576.0);
     eprintln!("{counts:?}");
     Ok(())

@@ -1,8 +1,17 @@
 name = "commie"
 main = "worker/index.js"
 compatibility_date = "2026-12-01"
+# Only here (`commie site --url` must say the same), not on workers.dev.
+routes = [{ pattern = "com.mirainu.co", custom_domain = true }]
+workers_dev = false
+preview_urls = false
 
 [assets]
 directory = "../../out/site"
 binding = "ASSETS"
-run_worker_first = true
+# Files that need nothing from the worker are served without running it.
+run_worker_first = ["/*", "!/static/*", "!/robots.txt", "!/sitemap.xml", "!/sitemap/*"]
+
+# Keeps the worker's responses, as their Cache-Control says, until the next deployment.
+[cache]
+enabled = true

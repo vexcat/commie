@@ -1,7 +1,7 @@
 # commie
 
 Searchable database of Windows COM/WinRT interfaces (methods, vtable offsets), classes,
-registrations and GUIDs, published as compressed static assets plus a small Cloudflare Worker.
+registrations and GUIDs, published as compressed static assets plus a small Cloudflare Worker that renders pages from them.
 
 It is built in four stages. Each is a crate, reads only what the one before wrote, and can be rerun
 on its own:
@@ -24,9 +24,9 @@ commie assets symbols --build 26300
 
 commie facts                                    # every strategy, about 3 minutes
 commie merge                                    # about 10 seconds
-commie site                                     # about 10 seconds
+commie site --url https://com.mirainu.co        # about 10 seconds; the URL is where it will be published
 
-python3 crates/site/dev.py out/site 8787 [host] # local preview (stands in for the worker)
+node crates/site/dev.mjs out/site 8787 [host]   # local preview (runs the worker)
 ```
 
 `--vendor`, `--out` and `--build` (default 26300) choose other places. Requires `xwin`, `clang-cl`,
@@ -287,27 +287,39 @@ indexes. It decides nothing about the data. Everything under `out/site/data` is 
 
 | Path | Contents |
 |---|---|
-| `meta.json` | counts, `batch_starts`, `catalog_chunk` |
+| `meta.json` | counts, `batch_starts`, `catalog_chunk`, `url` (`--url`) |
 | `e/<n>` | item records (~256 KiB uncompressed); record `id` is in batch *n* where `batch_starts[n] <= id` |
 | `c/<n>` | name catalog `[name, kind, url]`, ordered by (length, name); `catalog_chunk` rows per file |
 | `t/<hex>` | trigram → delta-encoded name ids; file = hex of the trigram's first two UTF-8 chars |
 | `g/<xx>` | GUID → record ids; `xx` = first two hex digits of the GUID string |
 | `n/<xx>` | lowercase exact name/alias → record ids (backs `/winrt/` and short queries); `xx` = FNV-1a(name) & 0xff |
 
-The client (`crates/site/web/app.js`) decompresses with `DecompressionStream('gzip')`, so assets are served as-is.
+Pages are HTML, rendered by the worker (`crates/site/worker`) from `g/` or `n/` and `e/`. Searching happens in the
+browser (`crates/site/web/app.js`), which reads the same static files and decompresses them with
+`DecompressionStream('gzip')`, so they are served as-is. `crates/site/web/common.js` is what both use.
+
+Beside `data/` go `robots.txt` and, if `--url` says where the site will be published, `sitemap.xml`: an index of
+`sitemap/<n>.xml`, which list every page (50,000 each, the protocol's limit). Pages then also have canonical links.
 
 Routes:
 
 * `/g/<guid>`: the canonical page for anything with a GUID. When several items share a GUID
-  (e.g. a property-key format ID), all of them are shown.
+  (e.g. a property-key format ID), all of them are shown. Other spellings (uppercase, braces) redirect to it.
 * `/winrt/<name>`: WinRT types without a GUID (runtime classes are identified by name). A WinRT
   type that has a GUID redirects to `/g/`.
 * `/?q=`: search. Method hits link to `/g/<guid>#m-<Method>`.
+* Anything else is a 404. For an unknown GUID or name, the browser then searches for it.
 
 Record ids are internal to a build and never appear in URLs. GUID-less non-WinRT types (plain C++
 classes, IID-less interfaces) get no page; their methods appear in derived interfaces' vtables.
 
 ### Publishing
 
-`wrangler deploy -c crates/site/wrangler.toml`: the worker (`crates/site/worker`) serves the HTML shell for page
-routes and passes `/data/*` and `/static/*` through to the assets binding.
+`wrangler deploy -c crates/site/wrangler.toml`, with Wrangler 4.69 or later, publishes to the domain in `routes` there;
+`--url` must say the same. The worker renders pages and passes `/data/*`
+through to the assets binding; `/static/*`, `robots.txt` and the sitemaps are served without running it.
+
+Its responses are kept by [Workers Cache](https://developers.cloudflare.com/workers/cache/) (`[cache]` in
+`wrangler.toml`): 30 days at the edge, an hour in browsers. The cache is per Worker version, so a deployment, which
+is also how data changes, starts with an empty one and nothing needs purging. It is not per host, so
+responses must not depend on the host: absolute URLs use `--url`.

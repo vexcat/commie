@@ -45,7 +45,11 @@ enum Cmd {
     /// Draw conclusions from the facts -> <out>/catalog.json
     Merge,
     /// Write the site from the catalog -> <out>/site/
-    Site,
+    Site {
+        /// Where it will be published (https://host), for the sitemap and canonical links
+        #[arg(long)]
+        url: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -223,6 +227,6 @@ fn main() -> Result<()> {
             facts::queryinterface::show(&bins, class)
         }
         Cmd::Merge => commie_merge::run(&cli.facts(), &cli.catalog()),
-        Cmd::Site => commie_site::run(&cli.catalog(), &cli.out.join("site")),
+        Cmd::Site { url } => commie_site::run(&cli.catalog(), &cli.out.join("site"), url.as_deref()),
     }
 }

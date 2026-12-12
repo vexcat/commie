@@ -5,7 +5,6 @@
 * { box-sizing: border-box; }
 body { margin:0; font:15px/1.5 system-ui, sans-serif; color:var(--fg); background:var(--bg); }
 header { display:flex; gap:1rem; align-items:center; padding:.75rem 1.25rem; border-bottom:1px solid var(--line); position:sticky; top:0; background:var(--bg); }
-header a.home { font-weight:700; color:var(--fg); text-decoration:none; }
 #q { flex:1; max-width:44rem; font:inherit; padding:.45rem .7rem; border:1px solid var(--line); border-radius:6px; background:var(--own); color:var(--fg); }
 main { padding:1rem 1.25rem 3rem; max-width:80rem; }
 a { color:var(--acc); }
@@ -32,7 +31,8 @@ button { font:inherit; font-size:12px; border:1px solid var(--line); background:
 .sources { color:var(--mut); font-size:13px; margin-top:2rem; }
 .ent { border-top:1px solid var(--line); margin-top:1.5rem; padding-top:.5rem; }
 h1.g { font-family: ui-monospace, Consolas, monospace; font-size:1.3rem; }
-.vt tr.hit { outline:2px solid var(--acc); }
+.vt tr[id] { scroll-margin-top:5rem; }
+.vt tr:target { outline:2px solid var(--acc); }
 .at { color:var(--mut); font-size:12px; }
 .hx { color:var(--mut); }
 .doc { font-style:italic; }

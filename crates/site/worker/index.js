@@ -1,22 +1,63 @@
-// Cloudflare Worker: serves the HTML shell for page routes; everything under /data and
-// /static comes from the static assets binding. Data files are stored gzip'd and are
-// decompressed by app.js, so they are served as-is.
-const SHELL = `<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>commie</title>
-<link rel="stylesheet" href="/static/app.css">
-</head><body>
-<header><a class="home" href="/">commie</a>
-<input id="q" type="search" placeholder="Interface, class, method or GUID" autocomplete="off" autofocus></header>
-<main id="main"></main>
-<script type="module" src="/static/app.js"></script>
-</body></html>`;
+// Cloudflare Worker: renders the page of a GUID or WinRT type from the data files, and passes
+// /data/ through. (/static/, robots.txt and the sitemaps are served without it: see wrangler.toml.)
+//
+// Responses are kept by Workers Cache, which sits in front of this and is keyed by path, query and
+// Worker version, but not by host: nothing here may depend on the request's host. A deployment
+// (which is also how data changes) starts with an empty cache, so anything may stay in it for long.
+import { normGuid, reader, urlOf } from '../web/common.js';
+import { choicePage, guidPage, homePage, itemPage, missingPage, shell } from './render.js';
+
+const EDGE_SECONDS = 30 * 24 * 3600;
+
+const headers = browserSeconds => ({
+  'Content-Type': 'text/html; charset=utf-8',
+  'Cache-Control': `public, max-age=${browserSeconds}`,
+  'Cloudflare-CDN-Cache-Control': `public, max-age=${EDGE_SECONDS}`,
+});
+
+const redirect = path => ({ redirect: path });
+
+// The page for a URL: what render.js makes, or a redirect to the canonical one.
+async function route(url, data) {
+  let path;
+  try {
+    path = decodeURIComponent(url.pathname);
+  } catch {
+    return missingPage();
+  }
+  if (path === '/') {
+    // Searching happens in the browser, which shows results instead of this.
+    const q = url.searchParams.get('q');
+    return { ...homePage(await data.meta()), ...(q && { noindex: true, hidden: true }) };
+  }
+  let m;
+  if ((m = path.match(/^\/g\/([^/]+)\/?$/))) {
+    const g = normGuid(m[1]);
+    const hit = /^[0-9a-f-]{36}$/.test(g) && (await data.byGuid(g))[0];
+    if (!hit) return missingPage(m[1]);
+    if (path !== `/g/${g}`) return redirect(`/g/${g}`);
+    return guidPage(g, await Promise.all(hit[1].map(data.entity)));
+  }
+  if ((m = path.match(/^\/winrt\/([^/]+)\/?$/))) {
+    const es = await Promise.all((await data.byName(m[1])).map(data.entity));
+    // The type that has its page here, even if others (often its CLSID) share its name.
+    const own = es.find(e => !e.guid && path === `/winrt/${e.name}`);
+    if (own) return itemPage(own, es.filter(e => e !== own));
+    const exact = es.filter(e => e.name === m[1] || (e.aliases || []).includes(m[1]));
+    const pick = exact.length ? exact : es;
+    if (!pick.length) return missingPage(m[1]);
+    if (pick.length > 1) return choicePage(m[1], pick);
+    // Spelled differently, or a type that has a GUID: that lives at its GUID URL.
+    return redirect(urlOf(pick[0]));
+  }
+  return missingPage();
+}
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    if (url.pathname.startsWith('/data/') || url.pathname.startsWith('/static/')) {
+    if (url.pathname.startsWith('/data/')) {
+      // Data files are stored gzip'd and decompressed by the client, so they are served as they are.
       const res = await env.ASSETS.fetch(request);
       if (!url.pathname.endsWith('.gz')) return res;
       const h = new Headers(res.headers);
@@ -25,6 +66,15 @@ export default {
       h.set('Cache-Control', 'public, max-age=3600');
       return new Response(res.body, { status: res.status, headers: h, encodeBody: 'manual' });
     }
-    return new Response(SHELL, { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+    try {
+      const data = reader(path => env.ASSETS.fetch(new Request(new URL('/data/' + path, url))));
+      const page = await route(url, data);
+      if (page.redirect) return new Response(null, { status: 301, headers: { ...headers(3600), Location: page.redirect } });
+      const status = page.status || 200;
+      return new Response(shell(page, (await data.meta()).url), { status, headers: headers(status === 200 ? 3600 : 60) });
+    } catch (err) {
+      console.error(err);
+      return new Response('Something went wrong.', { status: 500, headers: { 'Content-Type': 'text/plain', 'Cache-Control': 'no-store' } });
+    }
   },
 };
