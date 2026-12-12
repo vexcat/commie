@@ -337,6 +337,10 @@ function entityBody(e) {
     const more = e.proxy_for_count > e.proxy_for.length ? ` (first ${e.proxy_for.length})` : '';
     h += `<h4>Proxy/stub for ${e.proxy_for_count} interface${e.proxy_for_count === 1 ? '' : 's'}${more}</h4><ul class="cols">${e.proxy_for.map(g => `<li>${regValue(g, e)}</li>`).join('')}</ul>`;
   }
+  if (e.name_from) {
+    const f = e.name_from;
+    h += `<p class="sources">Name from ${f.rule === 'symbol' ? 'the IID’s own symbol' : `implementers’ or callers’ symbols (${esc(f.rule)})`}, ${f.votes} of ${f.of} occurrences.</p>`;
+  }
   if (e.sources && e.sources.length) h += `<p class="sources">Sources: ${e.sources.map(esc).join(', ')}</p>`;
   return h;
 }

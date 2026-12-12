@@ -30,6 +30,8 @@ pub struct Cfg<'a> {
     /// ATL classes (`commie win-impl`); skipped if absent.
     pub implementations: &'a Path,
     pub queries: &'a Path,
+    /// Evidence for IIDs' names (`commie win-names`); skipped if absent.
+    pub names: &'a Path,
     pub out: &'a Path,
     pub web: &'a Path,
     /// SDK include dir, scanned for A/W name macros.
@@ -471,7 +473,13 @@ pub fn build(cfg: &Cfg) -> Result<()> {
             } else {
                 eprintln!("no {}; run `commie win-qi` to include other QueryInterface implementations", cfg.queries.display());
             }
-            crate::site_impl::merge(&doc, &wr, &mut ents, &mut by_guid, &mut by_name);
+            let names: crate::names::NameDoc = if cfg.names.exists() {
+                serde_json::from_slice(&fs::read(cfg.names)?).with_context(|| cfg.names.display().to_string())?
+            } else {
+                eprintln!("no {}; run `commie win-names` to name more interfaces", cfg.names.display());
+                Default::default()
+            };
+            crate::site_impl::merge(&doc, &names, &wr, &mut ents, &mut by_guid, &mut by_name);
         } else {
             eprintln!("no {}; run `commie win-impl` to include ATL classes", cfg.implementations.display());
         }

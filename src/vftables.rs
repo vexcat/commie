@@ -147,7 +147,13 @@ pub(crate) fn signature(sym: &str, name: &str) -> Option<(String, Vec<String>)> 
     let needle = format!("::{name}(");
     let at = d.find(&needle)?;
     let open = at + needle.len() - 1;
-    let ret = d[..at].rsplit_once(' ').map(|(r, _)| r).unwrap_or("").trim_start_matches("virtual ").trim().to_string();
+    // The class's template arguments may have spaces of their own.
+    let mut depth = 0i32;
+    let cut = d[..at].char_indices().rev().find(|(_, c)| {
+        depth += (*c == '>') as i32 - (*c == '<') as i32;
+        *c == ' ' && depth == 0
+    });
+    let ret = cut.map(|(i, _)| &d[..i]).unwrap_or("").trim_start_matches("[thunk]:").trim().trim_start_matches("virtual ").trim().to_string();
     let mut depth = 0i32;
     let mut close = None;
     for (i, c) in d[open..].char_indices() {
@@ -256,5 +262,7 @@ mod tests {
         let (r, p) = signature("?GetDisplayName@CShellItem@@UEAAJW4_SIGDN@@PEAPEAG@Z", "GetDisplayName").unwrap();
         assert_eq!(r, "long");
         assert_eq!(p, vec!["_SIGDN", "unsigned short**"]);
+        let (r, _) = signature("?GetIids@?$A@U?$B@H@@H@@WBA@EAAJPEAKPEAPEAU_GUID@@@Z", "GetIids").unwrap();
+        assert_eq!(r, "long");
     }
 }

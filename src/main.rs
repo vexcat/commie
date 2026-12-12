@@ -2,7 +2,9 @@ mod atl;
 mod emu;
 mod fetch;
 mod model;
+mod msname;
 mod pdbread;
+mod names;
 mod proxy;
 mod qi;
 mod sdk;
@@ -156,6 +158,19 @@ enum Cmd {
         #[arg(long)]
         raw: Option<PathBuf>,
     },
+    /// Collect what template functions' symbols say about IIDs' names (needs win-qi, win-impl)
+    WinNames {
+        #[arg(long, default_value = "vendor/windows/26300")]
+        corpus: PathBuf,
+        #[arg(long, default_value = "out/names.json")]
+        out: PathBuf,
+        #[arg(long, default_value = "vendor/symbols")]
+        symbols: PathBuf,
+        #[arg(long = "impl", default_value = "out/impl.json")]
+        implementations: PathBuf,
+        #[arg(long = "qi", default_value = "out/qi.json")]
+        queries: PathBuf,
+    },
     /// Merge extractor outputs and write compressed site data.
     Build {
         #[arg(long, default_value = "out/sdk/sdk.json")]
@@ -173,6 +188,9 @@ enum Cmd {
         /// Other QueryInterface implementations (win-qi)
         #[arg(long = "qi", default_value = "out/qi.json")]
         queries: PathBuf,
+        /// Evidence for IIDs' names (win-names)
+        #[arg(long, default_value = "out/names.json")]
+        names: PathBuf,
         #[arg(long, default_value = "out/site")]
         out: PathBuf,
         #[arg(long, default_value = "web")]
@@ -192,6 +210,7 @@ fn main() -> anyhow::Result<()> {
         Cmd::WinReg { corpus, out } => winreg::run(&corpus, &out),
         Cmd::WinImpl { corpus, out, symbols } => atl::run(&corpus, &out, &symbols),
         Cmd::WinQi { corpus, out, symbols, file, class, raw } => qi::run(&corpus, &out, &symbols, file.as_deref(), class.as_deref(), raw.as_deref()),
+        Cmd::WinNames { corpus, out, symbols, implementations, queries } => names::run(&corpus, &out, &symbols, &[&implementations, &queries]),
         Cmd::WinSymbols { corpus, symbols } => symbols::fetch_all(&corpus, &symbols),
         Cmd::WinProxy { corpus, out, symbols, offline } => proxy::run(&corpus, &out, &symbols, offline),
         Cmd::WinExtract { iso, lof, out, tools, all_files } => win::run_extract(&win::Cfg { iso, lof, out, tools, all_files }),
@@ -202,8 +221,8 @@ fn main() -> anyhow::Result<()> {
             std::fs::write(&out, serde_json::to_vec(&w)?)?;
             Ok(())
         }
-        Cmd::Build { sdk, winmd, tlb, winreg, proxy, implementations, queries, out, web, include, sdk_version } => {
-            site::build(&site::Cfg { sdk: &sdk, winmd: &winmd, tlb: &tlb, winreg: &winreg, proxy: &proxy, implementations: &implementations, queries: &queries, out: &out, web: &web, include: &include, sdk_version })
+        Cmd::Build { sdk, winmd, tlb, winreg, proxy, implementations, queries, names, out, web, include, sdk_version } => {
+            site::build(&site::Cfg { sdk: &sdk, winmd: &winmd, tlb: &tlb, winreg: &winreg, proxy: &proxy, implementations: &implementations, queries: &queries, names: &names, out: &out, web: &web, include: &include, sdk_version })
         }
         Cmd::Sdk { sysroot, out, keep, filter, netfx, sample, no_pch, no_batch } => {
             let netfx = sdk::find_netfx(&netfx);

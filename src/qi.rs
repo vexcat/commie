@@ -122,23 +122,11 @@ impl QiClass {
     }
 }
 
-/// Names the binary's symbols give IIDs: `IID_IFoo`, C++/WinRT's `guid_v<Ns::IFoo>`.
+/// Names the binary's symbols give IIDs.
 fn iid_names(img: &Image, pubs: &Publics) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for (&rva, names) in &pubs.by_rva {
-        for n in names {
-            let plain = n.strip_prefix('?').map(|m| m.split('@').next().unwrap_or(m)).unwrap_or(n);
-            let name = if let Some(x) = plain.strip_prefix("IID_").filter(|x| !x.is_empty()) {
-                x.to_string()
-            } else if n.starts_with("??$guid_v@") {
-                let Some(d) = name_only(n) else { continue };
-                let Some(x) = d.split_once("guid_v<").and_then(|(_, x)| x.strip_suffix('>')) else { continue };
-                // `struct winrt::Windows::Foundation::IAsyncOperation<struct winrt::Foo>`
-                let x = x.trim().replace("struct ", "").replace("class ", "").replace("enum ", "").replace("winrt::impl::", "").replace("winrt::", "").replace("::", ".");
-                x.trim().to_string()
-            } else {
-                continue;
-            };
+        for name in names.iter().filter_map(|n| crate::names::own_name(n)) {
             if let Some(g) = img.guid(img.base + rva as u64) {
                 out.entry(g).or_insert(name);
             }
@@ -222,7 +210,7 @@ fn convert(img: &Image, pubs: &Publics, all: Vec<QiClass>, mapped: &BTreeSet<Str
             .filter(|v| v.offset.is_some())
             .map(|v| {
                 let (raw, bound) = read_vftable(img, pubs, v.rva, &c.scope, &starts);
-                Vft { for_: vftable_for(&format!("??_7{}", v.sym)), offset: v.offset.map(|o| o as u64), slots: vec![], raw, raw_ix: vec![], bound, rva: v.rva }
+                Vft { sym: Some(format!("??_7{}", v.sym)), for_: vftable_for(&format!("??_7{}", v.sym)), offset: v.offset.map(|o| o as u64), slots: vec![], raw, raw_ix: vec![], bound, rva: v.rva }
             })
             .collect();
         let how = if c.styles.len() == 1 && c.styles.contains("QISearch") { "QISearch" } else { "code" };
@@ -427,6 +415,20 @@ fn read_classes(e: &Emu, owners: &[(&str, BTreeSet<(&str, u32)>)], starts: &BTre
                 }
                 c.add(&r);
                 reports.push(r);
+            }
+        }
+        // No object is that large: the answer was a made-up pointer or, with several, a table
+        // was read past its end (whatever follows it taken for IIDs).
+        let far = |x: &QiEntry| x.offset.is_some_and(|o| o.unsigned_abs() > 0x10000);
+        match c.entries.iter().filter(|x| far(x)).count() {
+            0 => {}
+            1 | 2 => c.entries.iter_mut().filter(|x| far(x)).for_each(|x| {
+                x.offset = None;
+                x.other = Some("unknown address".into());
+            }),
+            _ => {
+                c.entries.retain(|x| !far(x));
+                c.gaps.insert("table of unknown length".into());
             }
         }
         // The object starts at its lowest vftable or interface.

@@ -312,6 +312,8 @@ struct Search {
     gaps: BTreeSet<String>,
     styles: BTreeSet<&'static str>,
     unplaced: BTreeSet<(i64, u64)>,
+    /// What an unknown IID was compared with, in order.
+    order: Vec<(u16, [u8; 16])>,
     /// An IID was not retried in every opaque state it was seen in.
     dropped: bool,
 }
@@ -541,6 +543,9 @@ impl<'i, 'a> Emu<'i, 'a> {
                 None => {}
             }
         }
+        // In the order the code compares them.
+        let place = |h: &Hit| s.order.iter().position(|(m, v)| (0..16).all(|i| m >> i & 1 == 0 || v[i] == h.iid[i])).unwrap_or(usize::MAX);
+        rep.hits.sort_by_key(place);
         rep.gaps = s.gaps;
         rep.styles = s.styles;
         rep.unplaced = s.unplaced;
@@ -733,6 +738,9 @@ impl Run<'_, '_, '_> {
             self.s.iid_funcs.insert(f);
         }
         let mut pin = self.pin;
+        if pin.mask == 0 && !self.s.order.contains(&(mask, v)) {
+            self.s.order.push((mask, v));
+        }
         for i in 0..16 {
             if mask >> i & 1 == 1 {
                 if pin.mask >> i & 1 == 1 && pin.v[i] != v[i] {

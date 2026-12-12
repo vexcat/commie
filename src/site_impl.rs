@@ -7,11 +7,12 @@
 //! Interfaces get `implementers`: the ATL classes whose COM map lists them.
 
 use crate::atl::ImplDoc;
+use crate::names::{self, NameDoc};
 use crate::site::{Entity, slot};
 use crate::winreg::WinReg;
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Rows kept per interface (IUnknown-like interfaces have thousands).
 const MAX_IMPLEMENTERS: usize = 300;
@@ -39,31 +40,7 @@ fn add_source(e: &mut Entity, s: &str) {
     }
 }
 
-/// `IFoo` of `Ns.IFoo` / `Ns::IFoo<Ns::Bar>`.
-fn last(n: &str) -> &str {
-    let head = n.split('<').next().unwrap_or(n);
-    &n[head.rfind([':', '.']).map_or(0, |i| i + 1)..]
-}
-
-/// The interface a vftable's name says it is for, if it names one (`IFoo`, `Ns::IFoo`;
-/// a generic only for the GUIDs WinRT computes for those), not a base class.
-fn interface_name(n: &str, iid: &str) -> Option<String> {
-    let generic = n.contains('<');
-    let n = if generic {
-        if iid.as_bytes().get(14) != Some(&b'5') {
-            return None;
-        }
-        n.replace("struct ", "").replace("class ", "").replace("enum ", "").replace("ABI::", "").replace("::", ".")
-    } else {
-        n.to_string()
-    };
-    let l = last(&n);
-    let l = l.strip_prefix("__").unwrap_or(l);
-    let named = l.len() > 1 && l.starts_with('I') && l[1..].starts_with(|c: char| c.is_ascii_uppercase()) && !l.split('<').next().unwrap_or(l).contains("Impl");
-    (named && !n.contains('`') && n.len() < 400 && (generic || !n.contains(' '))).then_some(n)
-}
-
-pub fn merge(doc: &ImplDoc, wr: &WinReg, ents: &mut Vec<Entity>, by_guid: &mut HashMap<String, usize>, by_name: &mut HashMap<String, usize>) {
+pub fn merge(doc: &ImplDoc, names: &NameDoc, wr: &WinReg, ents: &mut Vec<Entity>, by_guid: &mut HashMap<String, usize>, by_name: &mut HashMap<String, usize>) {
     let source = format!("win:{}", wr.build);
     let comp_idx: HashMap<&str, u32> = wr.components.iter().enumerate().map(|(i, c)| (c.id.as_str(), i as u32)).collect();
     let mut iface: HashMap<String, usize> = HashMap::new();
@@ -79,53 +56,44 @@ pub fn merge(doc: &ImplDoc, wr: &WinReg, ents: &mut Vec<Entity>, by_guid: &mut H
             _ => {}
         }
     }
-    // IIDs in COM maps that nothing else describes become interfaces, named by the
-    // binary's `IID_` symbol, else by the vftable at the entry's offset when it is the
-    // only entry there.
-    let mut found: BTreeMap<&str, BTreeMap<String, u32>> = BTreeMap::new();
-    for c in doc.files.iter().flat_map(|f| &f.classes) {
-        // Per offset: how many IIDs are new, and the names of the known ones.
-        let mut per_off: HashMap<u64, (u32, Vec<&str>)> = HashMap::new();
-        for e in &c.entries {
-            if let (Some(o), "simple", Some(g)) = (e.offset, e.kind.as_str(), &e.iid) {
-                let p = per_off.entry(o).or_default();
-                match iface.get(g) {
-                    Some(&i) => p.1.push(last(&ents[i].name)),
-                    None => p.0 += 1,
-                }
+    // IIDs that nothing else describes or names: those implementations answer, and those only
+    // asked for, if their symbols name them.
+    let known: HashMap<String, Vec<String>> = iface
+        .iter()
+        .map(|(g, &i)| (g.clone(), std::iter::once(&ents[i].name).chain(&ents[i].aliases).filter(|n| !n.starts_with("IID {")).cloned().collect()))
+        .collect();
+    let mut named = names::decide(names, doc, &known);
+    let answered: BTreeSet<&str> = doc.files.iter().flat_map(|f| &f.classes).flat_map(|c| &c.entries).filter_map(|e| e.iid.as_deref()).collect();
+    let mut asked: BTreeSet<String> = named.keys().cloned().collect();
+    asked.extend(answered.iter().map(|g| g.to_string()));
+    let (mut new_ifaces, mut with_name, mut renamed) = (0, 0, 0);
+    for g in asked {
+        let n = named.remove(&g);
+        let i = match iface.get(&g) {
+            Some(&i) => {
+                let Some(n) = &n else { continue };
+                ents[i].name = n.name.clone();
+                renamed += 1;
+                i
             }
-        }
-        for e in &c.entries {
-            let Some(g) = e.iid.as_deref().filter(|g| !iface.contains_key(*g)) else { continue };
-            let names = found.entry(g).or_default();
-            let vname = e
-                .offset
-                .filter(|_| e.kind == "simple")
-                .and_then(|o| {
-                    let p = per_off.get(&o).filter(|p| p.0 == 1)?;
-                    let n = interface_name(c.vftable_at(o, &[])?.for_.as_deref()?, g)?;
-                    (!p.1.contains(&last(&n))).then_some(n)
-                });
-            // Weights: an IID symbol beats a vftable name.
-            if let Some(n) = &e.iid_name {
-                *names.entry(n.clone()).or_default() += 2;
-            } else if let Some(n) = vname {
-                *names.entry(n).or_default() += 1;
+            None => {
+                let name = n.as_ref().map(|n| n.name.clone()).unwrap_or_else(|| format!("IID {{{}}}", g.to_ascii_uppercase()));
+                let mut e = Entity::new("interface", name);
+                e.guid = Some(g.clone());
+                e.body.insert("sources".into(), json!([source]));
+                let i = ents.len();
+                by_guid.entry(g.clone()).or_insert(i);
+                iface.insert(g.clone(), i);
+                ents.push(e);
+                new_ifaces += 1;
+                with_name += n.is_some() as usize;
+                i
             }
+        };
+        by_name.entry(ents[i].name.clone()).or_insert(i);
+        if let Some(n) = n {
+            ents[i].body.insert("name_from".into(), json!(n));
         }
-    }
-    let mut new_ifaces = 0;
-    for (g, names) in found {
-        let name = names.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0))).map(|x| x.0);
-        let mut e = Entity::new("interface", name.unwrap_or_else(|| format!("IID {{{}}}", g.to_ascii_uppercase())));
-        e.guid = Some(g.to_string());
-        e.body.insert("sources".into(), json!([source]));
-        let i = ents.len();
-        by_guid.entry(g.to_string()).or_insert(i);
-        by_name.entry(e.name.clone()).or_insert(i);
-        iface.insert(g.to_string(), i);
-        ents.push(e);
-        new_ifaces += 1;
     }
 
     // Names an interface may be spelled with in a vftable symbol (C++ / ABI / dotted),
@@ -239,7 +207,7 @@ pub fn merge(doc: &ImplDoc, wr: &WinReg, ents: &mut Vec<Entity>, by_guid: &mut H
         list.truncate(MAX_IMPLEMENTERS);
         e.body.insert("implementers".into(), json!(list));
     }
-    eprintln!("ATL: {classes} classes; {new_ifaces} interfaces created, {built} vtables built ({exact} likely exact); {n_atl} coclasses ({created} created), {n_ifaces} interfaces with implementers, {with_impl} COM map entries with method implementations");
+    eprintln!("ATL: {classes} classes; {new_ifaces} interfaces created ({with_name} named), {renamed} others named, {built} vtables built ({exact} likely exact); {n_atl} coclasses ({created} created), {n_ifaces} interfaces with implementers, {with_impl} COM map entries with method implementations");
 }
 
 /// Vtables for interfaces nothing else describes, from implementing classes' vftables.
@@ -301,6 +269,15 @@ fn vtables(doc: &ImplDoc, ents: &mut [Entity], iface: &HashMap<String, usize>, v
         let exact = ps.iter().any(|p| p.alone);
         // The base most pairings agree on (all bases are prefixes; take the longest common).
         let base = ps.iter().filter_map(|p| p.base).filter(|b| vtl.get(b).is_some_and(|&l| l <= n)).max_by_key(|b| vtl[b]);
+        // WinRT interfaces whose IInspectable is answered elsewhere: by its methods.
+        let says = |k: usize, m: &str| {
+            let named: Vec<&str> = ps.iter().filter_map(|p| method_of(p.raw.get(k)?.as_deref()?)).map(|m| m.0).collect();
+            !named.is_empty() && named.iter().all(|n| *n == m)
+        };
+        let base = match iface.get("af86e2e0-b12d-4c6a-9c5a-d7aa65101e90") {
+            Some(&i) if n >= 6 && base.is_none_or(|b| vtl[&b] <= 3) && says(3, "GetIids") && says(4, "GetRuntimeClassName") && says(5, "GetTrustLevel") => Some(i),
+            _ => base,
+        };
         let mut vt: Vec<Value> = match base {
             Some(b) => ents[b].body.get("vtable").and_then(Value::as_array).cloned().unwrap_or_default(),
             None => unknown_vt.clone().unwrap_or_default(),

@@ -337,7 +337,7 @@ pub fn pdb_ref(data: &[u8]) -> Option<PdbRef> {
 /// Readable form of a MIDL C name: `__x_ABI_CWindows_CFoo_CIBar` -> `Windows.Foo.IBar`.
 fn midl_name(n: &str) -> String {
     match n.strip_prefix("__x_") {
-        Some(r) => r.strip_prefix("ABI_C").unwrap_or(r).split("_C").collect::<Vec<_>>().join("."),
+        Some(r) => crate::names::c_name(n).map(|n| n.replace("::", ".")).unwrap_or_else(|| r.to_string()),
         None => n.to_string(),
     }
 }

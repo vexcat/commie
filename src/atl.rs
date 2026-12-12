@@ -133,6 +133,9 @@ pub struct Entry {
 
 #[derive(Serialize, Deserialize)]
 pub struct Vft {
+    /// Decorated name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sym: Option<String>,
     #[serde(rename = "for", default, skip_serializing_if = "Option::is_none")]
     pub for_: Option<String>,
     /// Offset of the subobject in the object: the adjustor of slot 0's QueryInterface
@@ -159,12 +162,12 @@ pub(crate) fn name_only(sym: &str) -> Option<String> {
     msvc_demangler::demangle(sym, DemangleFlags::NAME_ONLY).ok()
 }
 
-/// What a vftable symbol says it is for: `{for `IFoo'}` (C++ spelling `Ns::IFoo`, dotted
-/// for WinRT ABI types), or a template base spelled as demangled.
+/// What a vftable symbol says it is for: `{for `IFoo'}`, spelled as `names::pretty` does.
 pub(crate) fn vftable_for(sym: &str) -> Option<String> {
-    crate::vftables::vftable_target(sym)
-        .map(|t| if sym.contains("@ABI@@") { t.0 } else { t.0.replace('.', "::") })
-        .or_else(|| name_only(sym)?.split_once("{for `").map(|(_, r)| r.trim_end_matches("'}").to_string()))
+    match crate::msname::vftable(sym) {
+        Some((_, bases)) => bases.last().map(crate::names::pretty),
+        None => crate::vftables::vftable_target(sym).map(|t| if sym.contains("@ABI@@") { t.0 } else { t.0.replace('.', "::") }),
+    }
 }
 
 /// `?_GetEntries@CFoo@@SAPEBU_ATL_INTMAP_ENTRY@ATL@@XZ`: the class whose map it returns.
@@ -383,10 +386,7 @@ impl Ctx<'_, '_> {
             let fname = (func != 1).then(|| self.sym_at(func).iter().find_map(|n| method_of(n).map(|m| m.0.to_string()))).flatten();
             let iid_name = (piid != 0)
                 .then(|| {
-                    self.sym_at(piid).iter().find_map(|n| {
-                        let n = n.strip_prefix('?').map(|m| m.split('@').next().unwrap_or(m)).unwrap_or(n);
-                        n.strip_prefix("IID_").filter(|x| !x.is_empty()).map(String::from)
-                    })
+                    self.sym_at(piid).iter().find_map(|n| crate::names::own_name(n))
                 })
                 .flatten();
             let mut e = Entry { iid, iid_name, kind: "unknown".into(), offset: None, handler: None, via: via.map(String::from) };
@@ -427,7 +427,7 @@ pub(crate) fn read_file(img: &Image, pubs: &Publics) -> Vec<AtlClass> {
     let starts: std::collections::BTreeSet<u32> = pubs.by_rva.keys().copied().collect();
     let mut maps: BTreeMap<String, (u32, String)> = BTreeMap::new();
     let mut objmap: HashMap<String, String> = HashMap::new();
-    let mut vfts: HashMap<String, Vec<(Option<String>, u32)>> = HashMap::new();
+    let mut vfts: HashMap<String, Vec<(Option<String>, u32, &String)>> = HashMap::new();
     for (&rva, names) in &pubs.by_rva {
         for n in names {
             if let Some((class, scope)) = map_class(n) {
@@ -442,7 +442,7 @@ pub(crate) fn read_file(img: &Image, pubs: &Publics) -> Vec<AtlClass> {
                     let owner = Some(s[..i + 2].to_string());
                     let target = vftable_for(n);
                     if let Some(owner) = owner {
-                        vfts.entry(owner).or_default().push((target, rva));
+                        vfts.entry(owner).or_default().push((target, rva, n));
                     }
                 }
             }
@@ -471,9 +471,9 @@ pub(crate) fn read_file(img: &Image, pubs: &Publics) -> Vec<AtlClass> {
                 .get(owner)
                 .into_iter()
                 .flatten()
-                .map(|(t, rva)| {
+                .map(|(t, rva, sym)| {
                     let (raw, bound) = read_vftable(img, pubs, *rva, scope, &starts);
-                    Vft { for_: t.clone(), offset: subobject_offset(img, pubs, *rva, owner), slots: raw.iter().map(|s| s.as_ref().and_then(readable)).collect(), raw, raw_ix: vec![], bound, rva: *rva }
+                    Vft { sym: Some(sym.to_string()), for_: t.clone(), offset: subobject_offset(img, pubs, *rva, owner), slots: raw.iter().map(|s| s.as_ref().and_then(readable)).collect(), raw, raw_ix: vec![], bound, rva: *rva }
                 })
                 .collect();
             v.sort_by(|a, b| a.for_.cmp(&b.for_));

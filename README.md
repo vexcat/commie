@@ -41,6 +41,7 @@ cargo run --release -- win-proxy --corpus vendor/windows/<build> # -> out/proxy.
 cargo run --release -- win-symbols --corpus vendor/windows/<build> # PDB publics of every x64 binary
 cargo run --release -- win-impl --corpus vendor/windows/<build>  # -> out/impl.json (used by build)
 cargo run --release -- win-qi --corpus vendor/windows/<build>    # -> out/qi.json (used by build)
+cargo run --release -- win-names --corpus vendor/windows/<build> # -> out/names.json (used by build; after win-impl, win-qi)
 ```
 
 Also requires `7z`, `wine` and `x86_64-w64-mingw32-gcc`.
@@ -289,10 +290,8 @@ What `build` does with it:
   * The base is the longest known interface listed at the same offset. Methods are named
     when two thirds of the implementing functions agree, with C++ types from their
     decorated names.
-* IIDs only implementations know become interfaces of their own. Each is named by the
-  binary's `IID_IFoo` or `guid_v<IFoo>` symbol, else by the vftable at the entry's offset
-  when it is the only new IID there and the vftable is named for an interface that no known
-  IID there has (`IFoo`, `Ns::IFoo`), else `IID {…}`.
+* IIDs only implementations know become interfaces of their own, named as `win-names`
+  describes, else `IID {…}`.
 
 ### `win-qi`
 
@@ -341,6 +340,39 @@ those.
 
 Classes that are only bases of others (C++/WinRT's `produce<…>`, ...) are left out, as are
 WRL and C++/WinRT templates when a named class in the file answers the same.
+
+### `win-names`
+
+Names IIDs that no header, metadata, type library or registration names, from what symbols
+say near them. `src/msname.rs` parses decorated names into scopes and template arguments;
+`src/names.rs` collects names and decides. Evidence:
+
+* **The IID's own symbol:** `IID_IFoo`, C++/WinRT's `guid_v<Ns::IFoo>`.
+* **Template functions** whose code refers to one IID: `ComPtr<IBar>::As<IFoo>`,
+  `MakeAndInitialize<CFoo, IFoo>`, `get_activation_factory<…>`, ... These also name IIDs that
+  are only asked for, never answered.
+* **Vftables:** when a class answers one unknown IID with a vftable's address, what the
+  vftable is for. WRL's say the most: `ImplementsHelper<flags, 1, IFoo, IBar, FtmBase>` is at
+  IFoo's address, `ChainInterfaces<IFoo2, IFoo>` gives the IIDs there in the order the code
+  compares them. C++/CX names its boxes, delegates and per-class interfaces
+  (`__IFooPublicNonVirtuals`) the same way. IIDs named in one round leave fewer unknown ones
+  for the next.
+* **XAML classes** answer a private IID with the object itself. The only unknown IID that
+  a class and all its descendants answer is the class's (72 right, 1 wrong where another
+  pattern names it).
+
+Which template argument is the interface is not written down. Each place a name may come from is
+a pattern (`Microsoft::WRL::ComPtr::As#3.0`: argument 0 of the name's fourth part), and `build`
+scores every pattern on the IIDs whose names are known from elsewhere. Only those right at least
+5 times and 95% of the time are used, and over half the votes must agree. A WinRT generic's name
+goes to one IID only, since such IIDs are computed from the name, unless the IIDs' own symbols
+share it (WinUI 2 and 3 have different types of the same name).
+
+Check: hiding half the known names, learning from the other half and naming the hidden ones gives
+13,431 right and 88 different; without the IIDs' own symbols, 9,937 and 46. Many of the
+differences are variants (`IADOField` / `ADOField`).
+
+The interface's page says which pattern named it.
 
 ## Site data (`out/site/data`, all `*.json.gz` except `meta.json`)
 
