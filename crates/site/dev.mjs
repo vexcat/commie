@@ -9,7 +9,8 @@ import worker from './worker/index.js';
 
 const [dir = 'out/site', port = '8787', host = '127.0.0.1'] = process.argv.slice(2);
 const root = resolve(dir);
-const types = { '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.xml': 'application/xml', '.txt': 'text/plain' };
+const types = { '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.xml': 'application/xml', '.txt': 'text/plain',
+  '.svg': 'image/svg+xml', '.ico': 'image/x-icon' };
 
 // Stands in for the static assets binding.
 const ASSETS = {

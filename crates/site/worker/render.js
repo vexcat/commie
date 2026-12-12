@@ -327,7 +327,9 @@ export function shell(p, origin) {
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(p.title)}</title>
-${head}<link rel="stylesheet" href="/static/app.css">
+${head}<link rel="icon" href="/static/favicon.ico" sizes="32x32">
+<link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/app.css">
 <script type="module" src="/static/app.js"></script>
 </head><body>
 <header><input id="q" type="search" placeholder="Interface, class, method or GUID" autocomplete="off" autofocus></header>

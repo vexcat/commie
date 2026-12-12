@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <!-- A COM object as diagrams draw it: IUnknown on top, other interfaces at the side.
+       Edges are on even coordinates, so that they are sharp at 16 pixels. -->
+  <rect width="32" height="32" rx="6" fill="#c8202b"/>
+  <g fill="#ffd95a">
+    <rect x="14" y="12" width="14" height="16" rx="1"/>
+    <path d="M20 6h2v7h-2zM7 14h8v2H7zM7 22h8v2H7z"/>
+    <circle cx="21" cy="6" r="3"/>
+    <circle cx="7" cy="15" r="3"/>
+    <circle cx="7" cy="23" r="3"/>
+  </g>
+</svg>

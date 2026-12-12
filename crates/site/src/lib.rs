@@ -24,8 +24,14 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Static files, as the repository has them.
-const STATIC: [(&str, &str); 3] =
-    [("app.js", include_str!("../web/app.js")), ("common.js", include_str!("../web/common.js")), ("app.css", include_str!("../web/app.css"))];
+const STATIC: [(&str, &[u8]); 5] = [
+    ("app.js", include_bytes!("../web/app.js")),
+    ("common.js", include_bytes!("../web/common.js")),
+    ("app.css", include_bytes!("../web/app.css")),
+    ("favicon.svg", include_bytes!("../web/favicon.svg")),
+    // The same at 16, 32 and 48 pixels, for what doesn't take SVG.
+    ("favicon.ico", include_bytes!("../web/favicon.ico")),
+];
 
 /// Canonical URL: `/g/<guid>`, or `/winrt/<name>` for WinRT types without a GUID (runtime classes
 /// are identified by name). Anything else without a GUID gets no page.
@@ -86,8 +92,8 @@ pub fn run(catalog: &Path, out: &Path, url: Option<&str>) -> Result<()> {
     }
     std::fs::rename(out.join("data.new"), &data)?;
     std::fs::create_dir_all(out.join("static"))?;
-    for (name, text) in STATIC {
-        std::fs::write(out.join("static").join(name), text)?;
+    for (name, content) in STATIC {
+        std::fs::write(out.join("static").join(name), content)?;
     }
     sitemap::write(out, origin, pages.iter().map(|(_, _, url)| url).collect())?;
     eprintln!("{names} names; {} data files, {:.1} MiB compressed", w.files, w.bytes as f64 / 1048576.0);
