@@ -403,15 +403,16 @@ fn is_batchable(h: &Header) -> bool {
     h.rel.strip_prefix("winrt/").is_some_and(|n| n.to_ascii_lowercase().starts_with("windows."))
 }
 
-/// The plugin's output: (name, guid, tag) per line "guid\tname\ttag".
+/// The plugin's output: (name, guid, tag) per line "guid\tname\ttag". The GUID is as the header spells
+/// it, which may be braced (PerceptionDevice.h).
 fn read_uuid_list(path: &Path) -> Result<Vec<(String, String, String)>> {
     Ok(fs::read_to_string(path)
         .with_context(|| format!("plugin output {}", path.display()))?
         .lines()
         .filter_map(|l| {
             let mut f = l.split('\t');
-            let g = f.next()?;
-            Some((f.next()?.to_string(), g.to_string(), f.next()?.to_string()))
+            let g = commie_core::guid::parse(f.next()?)?;
+            Some((f.next()?.to_string(), g, f.next()?.to_string()))
         })
         .collect())
 }
