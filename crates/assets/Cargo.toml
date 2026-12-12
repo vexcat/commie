@@ -3,6 +3,7 @@ name = "commie-assets"
 description = "Getting and opening Windows and SDK files"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 commie-core.workspace = true

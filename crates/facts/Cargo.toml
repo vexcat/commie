@@ -3,6 +3,7 @@ name = "commie-facts"
 description = "What each discovery strategy finds, as it finds it"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 commie-core.workspace = true

@@ -3,6 +3,8 @@
 Searchable database of Windows COM/WinRT interfaces (methods, vtable offsets), classes,
 registrations and GUIDs, published as compressed static assets plus a small Cloudflare Worker that renders pages from them.
 
+AI disclosure: I asked Claude to write this over a handful of 5-hour windows on the Pro plan.
+
 It is built in four stages. Each is a crate, reads only what the one before wrote, and can be rerun
 on its own:
 
@@ -323,3 +325,7 @@ Its responses are kept by [Workers Cache](https://developers.cloudflare.com/work
 `wrangler.toml`): 30 days at the edge, an hour in browsers. The cache is per Worker version, so a deployment, which
 is also how data changes, starts with an empty one and nothing needs purging. It is not per host, so
 responses must not depend on the host: absolute URLs use `--url`.
+
+## License
+
+[WTFPL](LICENSE)
