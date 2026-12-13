@@ -146,9 +146,11 @@ WinUI 2, `WindowsUdk`, the shell's apps): interfaces and delegates (IID, slots, 
 
 ### `typelibs`
 
-MSFT-format type libraries of the Windows SDK and the .NET Framework SDK: `.tlb`/`.olb` files and `TYPELIB`
-resources in PE files. References into other libraries are resolved across all that are read.
-Vtable offsets are converted to x64 from each library's pointer size. Old SLTG-format libraries are
+MSFT-format type libraries of the Windows SDK, the .NET Framework SDK and every file of the Windows build, 64- and
+32-bit: `.tlb`/`.olb` files and `TYPELIB` resources in PE files. Identical ones are read once (757 of 841).
+References into other libraries are resolved across all that are read, by LIBID, version and bitness, because each
+of those can number its types differently.
+Vtable offsets are converted to x64 from each library's pointer size. Old SLTG-format libraries (three) are
 reported, not read.
 
 ### `components`
@@ -248,7 +250,7 @@ references are links.
 | Source | Trusted for |
 |---|---|
 | headers, metadata | everything they declare; metadata's projected types and parameter names win |
-| type libraries | parameter names, flags, DISPIDs, help strings, coclasses' interfaces; whole types no header has. A library may carry an older version, so its methods must match by slot, name and parameter count |
+| type libraries | parameter names, flags, DISPIDs, help strings, coclasses' interfaces; whole types no header has. Registered names win over theirs if they are the same but qualified (`System.Random`). A library may carry an older version, so its methods must match by slot, name and parameter count |
 | proxies | exact method counts, parameter directions, MIDL's interface names, bases within a file |
 | registry | names where nothing better is known. Nothing else: `NumMethods` and the like are often wrong |
 | symbols near a GUID | interface names, by patterns that prove right elsewhere |
@@ -305,10 +307,10 @@ right. With build 26300 and SDK 10.0.28000:
 
 | | With a proxy | Implementations only |
 |---|---|---|
-| Length | 99.96% | 98.82% where likely exact; upper bounds are exact 83.16% of the time |
+| Length | 99.96% | 98.82% where likely exact; upper bounds are exact 83.14% of the time |
 | Base | 98.99% | 95.51% |
 | Method names | 99.97% | 99.83% |
-| C++ parameter types | 97.89% | 97.97% |
+| C++ parameter types | 97.89% | 97.98% |
 
 ## Site
 

@@ -132,6 +132,14 @@ impl Cli {
     fn corpus(&self) -> PathBuf {
         self.vendor.join("windows").join(&self.build)
     }
+    /// The Windows build, for strategies that can do without.
+    fn extracted(&self) -> Option<PathBuf> {
+        let c = self.corpus();
+        if !c.exists() {
+            eprintln!("no Windows build; `commie assets windows` extracts one");
+        }
+        Some(c).filter(|c| c.exists())
+    }
     fn facts(&self) -> PathBuf {
         self.out.join("facts")
     }
@@ -195,16 +203,12 @@ impl Cli {
             }
             Strategy::Winmd => {
                 let meta = v.join(format!("winmd/Windows Kits/10/UnionMetadata/{}.0/Windows.winmd", h.sdk_version));
-                let corpus = self.corpus();
-                if !corpus.exists() {
-                    eprintln!("no Windows build; `commie assets windows` extracts one");
-                }
-                return facts::winmd::run(&meta, corpus.exists().then_some(corpus.as_path()), &out(facts::winmd::FILE));
+                return facts::winmd::run(&meta, self.extracted().as_deref(), &out(facts::winmd::FILE));
             }
             Strategy::Typelibs => {
                 let mut inputs = vec![v.join("sysroot/sdk/lib/um/x86_64")];
                 inputs.extend(netfx.map(|n| n.join("../../Lib/um/x64")));
-                return facts::typelib::run(&inputs, &out(facts::typelib::FILE));
+                return facts::typelib::run(&inputs, self.extracted().as_deref(), &out(facts::typelib::FILE));
             }
             Strategy::Components => return facts::components::run(&self.corpus(), &out(facts::components::FILE)),
             Strategy::Registry => return facts::registry::run(&self.corpus(), &out(facts::registry::FILE)),

@@ -5,7 +5,9 @@
 //! into other libraries (IDispatch from stdole2, ...) resolve to names and GUIDs: first the
 //! name/GUID of every typeinfo in every library, then the full extraction.
 
+use commie_assets::windows::current_files;
 use commie_core::guid;
+use rayon::prelude::*;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -24,6 +26,9 @@ pub struct TypelibFacts {
 pub struct TLib {
     /// File name (plus `#<resource id>` for embedded libraries other than 1).
     pub file: String,
+    /// The files of Windows that have exactly this library: (component, path).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub installed: Vec<(String, String)>,
     pub libid: Option<String>,
     pub name: String,
     pub version: String,
@@ -146,14 +151,24 @@ const S_CUSTDATA: usize = 11;
 enum Target {
     Local(usize),
     Guid(String),
-    Import { libid: Option<String>, index: usize },
+    Import { libid: Option<String>, version: u32, index: usize },
 }
 
 /// Names of every typeinfo of every library, for cross-library references.
 #[derive(Default)]
 pub struct Resolver {
     by_guid: HashMap<String, String>,
-    by_lib_index: HashMap<(String, usize), (String, Option<String>)>,
+    /// (LIBID, version, SYSKIND) -> its types. Versions number them differently, and so can the
+    /// 64- and 32-bit variants of one.
+    by_lib: HashMap<(String, u32, u32), Vec<Option<TRef>>>,
+}
+
+impl Resolver {
+    /// A type by its index in a library: the variant for the same system, if it was read.
+    fn import(&self, libid: &str, version: u32, syskind: u32, index: usize) -> Option<&TRef> {
+        let of = |s| self.by_lib.get(&(libid.to_string(), version, s));
+        of(syskind).or_else(|| (0..4).rev().find_map(of))?.get(index)?.as_ref()
+    }
 }
 
 impl<'a> Lib<'a> {
@@ -215,6 +230,9 @@ impl<'a> Lib<'a> {
     fn ti(&self, i: usize) -> usize {
         self.seg[S_TYPEINFO].off + i * 100
     }
+    fn syskind(&self) -> Result<u32> {
+        Ok(self.u32(0x14)? & 0xf)
+    }
     fn libid(&self) -> Result<Option<String>> {
         self.guid(self.i32(0x08)?)
     }
@@ -238,19 +256,16 @@ impl<'a> Lib<'a> {
         if flags & 0x10000 != 0 {
             return Ok(Target::Guid(self.guid(o_guid)?.context("imported reference without a GUID")?));
         }
-        let libid = self.guid(self.i32(self.seg[S_IMPFILES].off + o_file as usize)?)?;
-        Ok(Target::Import { libid, index: o_guid as usize })
+        let file = self.seg[S_IMPFILES].off + o_file as usize;
+        Ok(Target::Import { libid: self.guid(self.i32(file)?)?, version: self.u32(file + 8)?, index: o_guid as usize })
     }
     fn reference(&self, href: i32, r: &Resolver) -> Result<TRef> {
         Ok(match self.target(href)? {
             Target::Local(i) => TRef { name: self.ti_name(i)?, guid: self.ti_guid(i)? },
             Target::Guid(g) => TRef { name: r.by_guid.get(&g).cloned().unwrap_or_else(|| format!("{{{g}}}")), guid: Some(g) },
-            Target::Import { libid, index } => {
-                let key = (libid.clone().unwrap_or_default(), index);
-                match r.by_lib_index.get(&key) {
-                    Some((n, g)) => TRef { name: n.clone(), guid: g.clone() },
-                    None => TRef { name: format!("{{{}}}#{index}", libid.unwrap_or_default()), guid: None },
-                }
+            Target::Import { libid, version, index } => {
+                let libid = libid.unwrap_or_default();
+                r.import(&libid, version, self.syskind()?, index).cloned().unwrap_or_else(|| TRef { name: format!("{{{libid}}}#{index}"), guid: None })
             }
         })
     }
@@ -439,6 +454,7 @@ impl<'a> Lib<'a> {
         }
         Ok(TLib {
             file,
+            installed: vec![],
             libid: self.libid()?,
             name: self.name(self.i32(0x38)?)?,
             version: format!("{}.{}", ver & 0xffff, ver >> 16),
@@ -538,6 +554,11 @@ fn libraries(data: &[u8]) -> Result<Vec<(u16, &[u8])>> {
     Ok(out)
 }
 
+fn is_pe(data: &[u8]) -> bool {
+    let at = data.get(0x3c..0x40).map_or(usize::MAX, |b| u32::from_le_bytes(b.try_into().unwrap()) as usize);
+    data.starts_with(b"MZ") && at.checked_add(4).and_then(|end| data.get(at..end)) == Some(b"PE\0\0")
+}
+
 fn is_candidate(p: &Path) -> bool {
     let ext = p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
     matches!(ext.as_deref(), Some("tlb" | "olb" | "dll" | "ocx" | "exe"))
@@ -560,65 +581,109 @@ fn collect(inputs: &[PathBuf]) -> Vec<PathBuf> {
     files
 }
 
-pub fn run(inputs: &[PathBuf], out: &Path) -> Result<()> {
-    let files = collect(inputs);
-    let mut blobs: Vec<(String, Vec<u8>)> = vec![];
-    let mut doc = TypelibFacts::default();
-    let mut pe_without = 0;
-    for f in &files {
-        let fname = f.file_name().unwrap().to_string_lossy().to_string();
-        let data = std::fs::read(f)?;
-        match libraries(&data) {
-            Ok(libs) => {
-                if libs.is_empty() {
-                    pe_without += 1;
-                }
-                for (rid, b) in libs {
-                    blobs.push((if rid == 1 { fname.clone() } else { format!("{fname}#{rid}") }, b.to_vec()));
-                }
+/// A library as it is in some file.
+struct Found {
+    /// File name (see `TLib::file`).
+    name: String,
+    installed: Option<(String, String)>,
+    data: Vec<u8>,
+}
+
+/// `inputs`: the SDKs' directories. `corpus`: the Windows build, if there is one.
+pub fn run(inputs: &[PathBuf], corpus: Option<&Path>, out: &Path) -> Result<()> {
+    let sdk = collect(inputs).into_iter().map(|f| (f.file_name().unwrap().to_string_lossy().to_string(), None, f));
+    let windows = corpus.map(current_files).transpose()?.unwrap_or_default().into_iter().filter(|f| f.file.exists());
+    let windows = windows.map(|f| (f.path.rsplit('\\').next().unwrap_or_default().to_string(), Some((f.comp, f.path)), f.file));
+    let files: Vec<_> = sdk.chain(windows).collect();
+    let read: Vec<Result<Vec<Found>>> = files
+        .par_iter()
+        .map(|(name, installed, path)| {
+            let data = std::fs::read(path)?;
+            // (Windows has files of other kinds under these extensions: 16-bit programs, metadata.)
+            if installed.is_some() && !data.starts_with(b"MSFT") && !data.starts_with(b"SLTG") && !is_pe(&data) {
+                return Ok(vec![]);
             }
-            // A PE file without TYPELIB resources is normal; anything else is worth reporting.
-            Err(e) => doc.errors.push((f.display().to_string(), format!("{e:#}"))),
-        }
-    }
-    let libs: Vec<(String, Lib)> = blobs
-        .iter()
-        .filter_map(|(n, b)| match Lib::open(b) {
-            Ok(l) => Some((n.clone(), l)),
-            Err(e) => {
-                doc.errors.push((n.clone(), format!("{e:#}")));
-                None
-            }
+            let name = |rid| if rid == 1 { name.clone() } else { format!("{name}#{rid}") };
+            Ok(libraries(&data)?.into_iter().map(|(rid, b)| Found { name: name(rid), installed: installed.clone(), data: b.to_vec() }).collect())
         })
         .collect();
-    let mut r = Resolver::default();
-    for (_, l) in &libs {
-        let libid = l.libid().ok().flatten().unwrap_or_default();
-        for i in 0..l.nti {
-            let (Ok(n), Ok(g)) = (l.ti_name(i), l.ti_guid(i)) else { continue };
-            if let Some(g) = &g {
-                r.by_guid.entry(g.clone()).or_insert_with(|| n.clone());
-            }
-            r.by_lib_index.entry((libid.clone(), i)).or_insert((n, g));
+    let mut doc = TypelibFacts::default();
+    let mut found: Vec<Found> = Vec::new();
+    for ((_, _, path), r) in files.iter().zip(read) {
+        match r {
+            Ok(f) => found.extend(f),
+            Err(e) => doc.errors.push((path.display().to_string(), format!("{e:#}"))),
         }
     }
-    for (n, l) in &libs {
-        match l.extract(n.clone(), &r) {
-            Ok(lib) => doc.libs.push(lib),
-            Err(e) => doc.errors.push((n.clone(), format!("{e:#}"))),
+    // The same library in several files (64- and 32-bit, mostly) is read once.
+    let mut first: HashMap<&[u8], usize> = HashMap::new();
+    let mut copies: Vec<Vec<(String, String)>> = vec![vec![]; found.len()];
+    for (i, f) in found.iter().enumerate() {
+        let k = *first.entry(&f.data).or_insert(i);
+        copies[k].extend(f.installed.clone());
+    }
+    let mut libs: Vec<(usize, Lib)> = Vec::new();
+    for (i, f) in found.iter().enumerate().filter(|(i, f)| first[f.data.as_slice()] == *i) {
+        match Lib::open(&f.data) {
+            Ok(l) => libs.push((i, l)),
+            Err(e) => doc.errors.push((f.name.clone(), format!("{e:#}"))),
+        }
+    }
+    let mut r = Resolver::default();
+    for (_, l) in &libs {
+        let types: Vec<Option<TRef>> = (0..l.nti).map(|i| Some(TRef { name: l.ti_name(i).ok()?, guid: l.ti_guid(i).ok()? })).collect();
+        for t in types.iter().flatten() {
+            if let Some(g) = &t.guid {
+                r.by_guid.entry(g.clone()).or_insert_with(|| t.name.clone());
+            }
+        }
+        if let (Ok(Some(libid)), Ok(version), Ok(syskind)) = (l.libid(), l.u32(0x18), l.syskind()) {
+            r.by_lib.entry((libid, version, syskind)).or_insert(types);
+        }
+    }
+    for (i, l) in &libs {
+        let name = &found[*i].name;
+        match l.extract(name.clone(), &r) {
+            Ok(lib) => doc.libs.push(TLib { installed: copies[*i].clone(), ..lib }),
+            Err(e) => doc.errors.push((name.clone(), format!("{e:#}"))),
         }
     }
     let ntypes: usize = doc.libs.iter().map(|l| l.types.len()).sum();
-    eprintln!(
-        "{} files scanned, {} type libraries ({} types), {} PE files without one, {} errors",
-        files.len(),
-        doc.libs.len(),
-        ntypes,
-        pe_without,
-        doc.errors.len()
-    );
+    eprintln!("{} files scanned, {} type libraries, {} different ones ({ntypes} types), {} errors", files.len(), found.len(), doc.libs.len(), doc.errors.len());
     for (f, e) in &doc.errors {
         eprintln!("  {f}: {e}");
     }
     commie_core::save(out, &doc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Types are numbered per version and variant of a library.
+    #[test]
+    fn imports() {
+        let types = |names: &[&str]| names.iter().map(|n| Some(TRef { name: n.to_string(), guid: None })).collect::<Vec<_>>();
+        let mut r = Resolver::default();
+        r.by_lib.insert(("lib".into(), 1, 1), types(&["A", "B"]));
+        r.by_lib.insert(("lib".into(), 1, 3), types(&["B", "A"]));
+        r.by_lib.insert(("lib".into(), 2, 1), types(&["New", "A", "B"]));
+        let name = |version, syskind, i| r.import("lib", version, syskind, i).map(|t| t.name.as_str());
+        assert_eq!((name(1, 1, 0), name(1, 3, 0)), (Some("A"), Some("B")));
+        // Only a 32-bit variant was read.
+        assert_eq!(name(2, 3, 0), Some("New"));
+        assert_eq!((name(3, 1, 0), name(1, 1, 2)), (None, None));
+    }
+
+    #[test]
+    fn pe() {
+        let mut f = vec![0u8; 0x48];
+        f[..2].copy_from_slice(b"MZ");
+        f[0x3c] = 0x40;
+        assert!(!is_pe(&f));
+        f[0x40..0x44].copy_from_slice(b"PE\0\0");
+        assert!(is_pe(&f));
+        f[0x3f] = 0xff;
+        assert!(!is_pe(&f) && !is_pe(b"MZ"));
+    }
 }

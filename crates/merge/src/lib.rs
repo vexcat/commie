@@ -440,6 +440,12 @@ fn merge(facts: &Facts, clock: &mut Clock) -> Catalog {
             e.name_from = Some(NameEvidence { rule: n.rule, votes: n.votes, of: n.of });
         }
     }
+    // Type libraries' names aren't always those that binaries use (`Recordset` / `IDAORecordsetW`).
+    for (g, n) in uses.keys() {
+        if let Some(i) = items.interface(g).filter(|&i| items.all[i].name_rank == rank::TYPELIB) {
+            items.all[i].alias(n);
+        }
+    }
     // Classes that only a symbol of their CLSID names.
     for (s, g) in facts.symbols.files.iter().flat_map(|f| &f.symbols) {
         let Some(n) = s.trim_start_matches('?').strip_prefix("CLSID_") else { continue };

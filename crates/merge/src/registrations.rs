@@ -213,6 +213,14 @@ pub fn merge(facts: &RegistryFacts, build: &str, comps: &mut Components, items: 
                 }
                 // Other objects' registered names are usually all there is: descriptions.
                 _ if e.name_rank > rank::DESCRIPTION => e.propose(&n, rank::DESCRIPTION),
+                // Type libraries have only the `Random` of `System.Random`.
+                Kind::Coclass if e.name_rank == rank::TYPELIB && !n.contains(' ') && n.rsplit_once('.').is_some_and(|(_, own)| own == e.name) => {
+                    let short = std::mem::replace(&mut e.name, n);
+                    e.alias(&short);
+                }
+                // "Windows Media Player" is what people look for, not `WMPLib`. (Proxies' classes all
+                // are a PSFactoryBuffer.)
+                Kind::Coclass | Kind::Typelib if n != "PSFactoryBuffer" => e.alias(&n),
                 _ => {}
             }
         }
