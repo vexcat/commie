@@ -52,8 +52,10 @@ impl Manifest {
         if matches!(self.arch.as_str(), "wow64" | "x86") { 32 } else { 64 }
     }
 
-    /// Where one of its files lands, in `canon` form.
+    /// Where one of its files lands, in `canon` form. A name with a directory in it says where the
+    /// component keeps the file; `dest` is the whole directory it is installed to.
     pub fn installed(&self, dest: &str, name: &str) -> String {
+        let name = name.rsplit('\\').next().unwrap_or(name);
         canon(&expand(&format!("{}\\{name}", dest.trim_end_matches('\\')), self.bits()), self.bits())
     }
 }

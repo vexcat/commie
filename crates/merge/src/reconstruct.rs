@@ -140,6 +140,11 @@ pub fn fits_wire<S: AsRef<str>>(ndr: &[PParam], cpp: &[S]) -> bool {
         })
 }
 
+/// C++/WinRT's side of the ABI has `void*` for every interface and `int` for enums and HRESULTs.
+fn is_erased(sym: &str) -> bool {
+    sym.contains("@impl@winrt@@")
+}
+
 fn hresult(t: &str) -> String {
     if t == "long" { "HRESULT".into() } else { t.into() }
 }
@@ -213,11 +218,12 @@ pub fn infer(iid: &str, proxy: Option<&Proxied>, pairs: &[Pairing], known: &Know
             }
             let of: usize = votes.values().map(Vec::len).sum();
             let winner = votes.iter().max_by_key(|(_, v)| v.len()).filter(|(_, v)| v.len() * 3 > of * 2);
-            // The signature most of the winner's functions have.
+            // The signature most of the winner's functions have, of those that keep their types.
             let sig = winner.and_then(|(_, v)| {
-                let mut sigs: BTreeMap<(String, Vec<String>), u32> = BTreeMap::new();
-                for s in v.iter().filter_map(|s| signature(s, method_of(s)?.0)) {
-                    *sigs.entry(s).or_default() += 1;
+                let mut sigs: BTreeMap<(String, Vec<String>), (u32, u32)> = BTreeMap::new();
+                for (s, sig) in v.iter().filter_map(|s| Some((s, signature(s, method_of(s)?.0)?))) {
+                    let n = sigs.entry(sig).or_default();
+                    *(if is_erased(s) { &mut n.1 } else { &mut n.0 }) += 1;
                 }
                 sigs.into_iter().max_by_key(|x| x.1).map(|x| x.0)
             });
@@ -361,6 +367,17 @@ mod tests {
         assert_eq!((i.slots, i.extent, i.bases[0].guid.as_deref()), (4, Extent::Likely, Some(IUNKNOWN)));
         assert_eq!(i.methods[0].params[0].ty, "const wchar_t*");
         assert_eq!(i.methods[0].ret.as_deref(), Some("HRESULT"));
+    }
+
+    /// However many C++/WinRT implementations there are, one that has the types knows better.
+    #[test]
+    fn erased_types() {
+        let known = Known { macros: &HashSet::new(), winrt: &HashSet::new(), len: &HashMap::new(), registered_base: &HashMap::new() };
+        let erased = "?Put@?$produce@UC@@UIFoo@@@impl@winrt@@UEAAHPEAX@Z";
+        let typed = "?Put@C@@UEAAJPEAUIBar@@@Z";
+        let param = |fs: &[&str]| infer(IID, None, &fs.iter().map(|f| vft(&[f], true, &[])).collect::<Vec<_>>(), &known).unwrap().methods[0].params[0].ty.clone();
+        assert_eq!(param(&[erased, erased, typed]), "IBar*");
+        assert_eq!(param(&[erased, erased]), "void*");
     }
 
     #[test]

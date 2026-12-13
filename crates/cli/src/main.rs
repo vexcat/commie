@@ -74,9 +74,18 @@ enum Assets {
         /// Keep every payload file, not just PE/typelib/winmd
         #[arg(long)]
         all_files: bool,
+        /// Add what an earlier extraction of the same ISOs left out
+        #[arg(long)]
+        fill: bool,
         /// Only decompress the payload files of a build that is already extracted
-        #[arg(long, conflicts_with_all = ["iso", "lof", "all_files"])]
+        #[arg(long, conflicts_with_all = ["iso", "lof", "all_files", "fill"])]
         decode_only: bool,
+    },
+    /// Compare the extracted files with what the components' manifests say
+    Check {
+        /// The build was extracted with --all-files
+        #[arg(long)]
+        all_files: bool,
     },
     /// Public symbols of the build's x64 binaries, from Microsoft's symbol server
     Symbols,
@@ -146,13 +155,15 @@ impl Cli {
                 sdk::fetch_netfx(&cache, &v.join("netfx"))
             }
             Assets::Windows { decode_only: true, .. } => windows::decode_payload(&self.corpus(), &v.join("tools/lib")),
-            Assets::Windows { iso, lof, all_files, .. } => windows::extract::run_extract(&windows::extract::Cfg {
+            Assets::Windows { iso, lof, all_files, fill, .. } => windows::extract::run_extract(&windows::extract::Cfg {
                 iso: iso.clone().expect("required without --decode-only"),
                 lof: lof.clone(),
                 out: self.corpus(),
                 tools: v.join("tools"),
                 all_files: *all_files,
+                fill: *fill,
             }),
+            Assets::Check { all_files } => windows::check(&self.corpus(), *all_files),
             Assets::Symbols => symbols::fetch_all(&self.corpus(), &v.join("symbols")),
         }
     }

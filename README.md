@@ -59,7 +59,8 @@ Demand from a Languages and Optional Features ISO:
   registrations (`Interface\{IID}\ProxyStubClsid32`, `CLSID\...\InprocServer32`, `TypeLib`) live.
   This includes features the image stages but doesn't enable.
 * `components/<component>/`: payload files. By default only PE files, type libraries and
-  `.winmd` are kept (`--all-files` keeps everything). The `r/`/`f/` delta subdirectories are skipped.
+  `.winmd` are kept (`--all-files` keeps everything). The `r/`, `f/` and `n/` delta
+  subdirectories are skipped; others hold files like any other (`Amd64\UNIDRV.DLL`).
 * `packages/*.mum`: package manifests, from the image's `servicing/Packages` and the FOD cabs.
 * `index.json`: the editions, and for each component and package, which editions and FOD cabs carry it.
 
@@ -73,10 +74,15 @@ Payload files of optional features may be compressed too: `DCS\x01` and blocks o
 decompresses (`dcs.rs`). Each is replaced only if it then has the SHA-256 in its component's manifest.
 `--decode-only` does just that, for a build that is already extracted.
 
+Every extraction ends with `commie assets check`, which compares all files with the manifests: each must have its
+hash, and a component must have all of its files. Components without any are only counted, because images keep
+manifests of what updates removed (17 components, 97 files in build 26300). `--fill`, with the same ISOs, adds
+what an earlier extraction left out.
+
 ### `assets symbols`
 
 Fetches the PDB of every x64 binary of the build from Microsoft's symbol server, and keeps only its
-public symbols (`vendor/symbols/<pdb>/<GUID><age>/publics.gz`, under 300 MB for about 6,200 PDBs).
+public symbols (`vendor/symbols/<pdb>/<GUID><age>/publics.gz`, about 340 MB for about 6,400 PDBs).
 
 ## Facts
 
@@ -134,7 +140,7 @@ compilation (`base_guids`). `aw_macros` lists the names that headers `#define` t
 
 ### `winmd`
 
-The SDK's `UnionMetadata/Windows.winmd` and the 202 `.winmd` files that Windows' components install (Windows App SDK,
+The SDK's `UnionMetadata/Windows.winmd` and the 222 `.winmd` files that Windows' components install (Windows App SDK,
 WinUI 2, `WindowsUdk`, the shell's apps): interfaces and delegates (IID, slots, parameter names), runtime classes
 (default, static and factory interfaces). File by file, because unrelated ones declare types of the same names.
 
@@ -284,17 +290,18 @@ answers fits its vftables. COM maps don't list IUnknown; it is added where ATL f
   IDispatch also by their methods.
 * **Methods** are named when over two thirds of the implementing functions agree. A function in several slots, or
   whose signature doesn't fit the NDR procedure, was folded with another and doesn't vote. Types
-  are the implementation's, spelled as headers would; else the wire's.
+  are the implementation's, spelled as headers would; else the wire's. C++/WinRT's
+  functions, which take `void*` for every interface, only count where there are no others.
 
 Every merge runs the same inference on interfaces that headers declare, and prints how often it is
 right. With build 26300 and SDK 10.0.28000:
 
 | | With a proxy | Implementations only |
 |---|---|---|
-| Length | 99.96% | 98.82% where likely exact; upper bounds are exact 83.17% of the time |
-| Base | 98.98% | 95.57% |
+| Length | 99.96% | 98.82% where likely exact; upper bounds are exact 83.16% of the time |
+| Base | 98.99% | 95.51% |
 | Method names | 99.97% | 99.83% |
-| C++ parameter types | 97.65% | 97.82% |
+| C++ parameter types | 97.46% | 97.72% |
 
 ## Site
 

@@ -10,6 +10,8 @@
 //!   index.json                  editions, and which editions / cabs carry
 //!                               each component and package
 //!
+//! Run again with `fill`, it adds what an earlier extraction left out.
+//!
 //! External tools: 7z, wimlib (vendor/tools), wine and mingw for dcmdec.
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
@@ -25,10 +27,12 @@ pub struct Cfg {
     pub out: PathBuf,
     pub tools: PathBuf,
     pub all_files: bool,
+    /// Add to what is already extracted.
+    pub fill: bool,
 }
 
 /// Payload kept by default: anything that can carry COM metadata.
-const EXTS: &[&str] = &["dll", "exe", "ocx", "cpl", "ax", "scr", "drv", "sys", "tlb", "olb", "winmd"];
+const EXTS: &[&str] = &["dll", "exe", "ocx", "cpl", "ax", "scr", "drv", "sys", "tsp", "tlb", "olb", "winmd"];
 
 #[derive(Serialize)]
 struct Edition {
@@ -64,7 +68,13 @@ fn is_component(id: &str) -> bool {
         && parts[parts.len() - 3].contains('.')
 }
 
-fn keep_file(name: &str, all: bool) -> bool {
+/// Updates keep deltas from and to the first release beside a component's files. (Its own
+/// subdirectories have other names.)
+fn is_delta(rest: &str) -> bool {
+    rest.split_once('/').is_some_and(|(dir, _)| matches!(dir, "r" | "f" | "n"))
+}
+
+pub fn keep_file(name: &str, all: bool) -> bool {
     all || name
         .rsplit_once('.')
         .is_some_and(|(_, e)| EXTS.iter().any(|x| x.eq_ignore_ascii_case(e)))
@@ -155,8 +165,7 @@ fn list_image(t: &Tools, wim: &Path, image: u32, all: bool) -> Result<ImageList>
                 l.components.insert(id.to_string());
                 l.files.push(p.clone());
             }
-        } else if is_component(top) && !rest.contains('/') && keep_file(rest, all) {
-            // Subdirectories are r/ and f/ deltas against the full file.
+        } else if is_component(top) && !is_delta(rest) && keep_file(rest, all) {
             l.files.push(p.clone());
         }
     }
@@ -167,6 +176,18 @@ fn list_image(t: &Tools, wim: &Path, image: u32, all: bool) -> Result<ImageList>
         }
     }
     Ok(l)
+}
+
+/// Where a path of the image goes.
+fn place(out: &Path, p: &str) -> Option<PathBuf> {
+    if let Some(f) = p.strip_prefix("/Windows/servicing/Packages/") {
+        return Some(out.join("packages").join(f));
+    }
+    let rel = p.strip_prefix("/Windows/WinSxS/")?;
+    Some(match rel.strip_prefix("Manifests/") {
+        Some(f) => out.join("manifests").join(f),
+        None => out.join("components").join(rel),
+    })
 }
 
 /// Move `src` into `dst`, merging directories; existing files win.
@@ -199,7 +220,7 @@ fn extract_wim(t: &Tools, cfg: &Cfg, wim: &Path, eds: &[Edition], idx: &mut Inde
         }
         // WIM resources are single-instance, so a path present in several
         // images is the same file; extract it from the first one.
-        let new: Vec<&String> = l.files.iter().filter(|f| !taken.contains(*f)).collect();
+        let new: Vec<&String> = l.files.iter().filter(|f| !taken.contains(*f) && !place(&cfg.out, f).is_some_and(|p| p.exists())).collect();
         eprintln!("image {} {}: {} components, {} packages, {} new files", ed.index, ed.edition, l.components.len(), l.packages.len(), new.len());
         if new.is_empty() {
             continue;
@@ -217,16 +238,22 @@ fn extract_wim(t: &Tools, cfg: &Cfg, wim: &Path, eds: &[Edition], idx: &mut Inde
         taken.extend(new.into_iter().cloned());
     }
     let sxs = tmp.join("Windows/WinSxS");
-    merge_into(&sxs.join("Manifests"), &cfg.out.join("manifests"))?;
-    for e in fs::read_dir(&sxs)? {
+    if sxs.join("Manifests").exists() {
+        merge_into(&sxs.join("Manifests"), &cfg.out.join("manifests"))?;
+    }
+    for e in fs::read_dir(&sxs).into_iter().flatten() {
         let e = e?;
         let name = e.file_name().to_string_lossy().into_owned();
         if is_component(&name) {
             merge_into(&e.path(), &cfg.out.join("components").join(&name))?;
         }
     }
-    merge_into(&tmp.join("Windows/servicing/Packages"), &cfg.out.join("packages"))?;
-    fs::remove_dir_all(&tmp)?;
+    if tmp.join("Windows/servicing/Packages").exists() {
+        merge_into(&tmp.join("Windows/servicing/Packages"), &cfg.out.join("packages"))?;
+    }
+    if tmp.exists() {
+        fs::remove_dir_all(&tmp)?;
+    }
     Ok(())
 }
 
@@ -288,7 +315,7 @@ fn extract_lof(cfg: &Cfg, lof: &Path, idx: &mut Index) -> Result<()> {
                     idx.packages.entry(f[..f.len() - 4].to_string()).or_default().fod.push(stem.clone());
                     cfg.out.join("packages").join(f)
                 }
-                [dir, f] if is_component(dir) && keep_file(f, cfg.all_files) => cfg.out.join("components").join(dir).join(f),
+                [dir, rest @ ..] if is_component(dir) && !rest.is_empty() && !is_delta(&rest.join("/")) && keep_file(&rest[rest.len() - 1], cfg.all_files) => cfg.out.join("components").join(&rel),
                 _ => continue,
             };
             // Same identity means same bits; the image copy may already exist.
@@ -365,8 +392,8 @@ pub fn run_extract(cfg: &Cfg) -> Result<()> {
     if !t.bin.join("wimextract").exists() {
         bail!("wimlib not found under {}; see README", cfg.tools.display());
     }
-    if cfg.out.join("manifests").exists() || cfg.out.join("components").exists() {
-        bail!("{} already has an extracted corpus; remove manifests/, components/ and packages/ to redo it", cfg.out.display());
+    if !cfg.fill && (cfg.out.join("manifests").exists() || cfg.out.join("components").exists()) {
+        bail!("{} already has an extracted corpus; --fill adds what it lacks, or remove manifests/, components/ and packages/ to redo it", cfg.out.display());
     }
     fs::create_dir_all(&cfg.out)?;
     let wim = cfg.out.join("install.wim");
@@ -391,5 +418,16 @@ pub fn run_extract(cfg: &Cfg) -> Result<()> {
     let only_fod = idx.components.values().filter(|m| m.editions.is_empty()).count();
     eprintln!("{} components ({} only in FOD cabs), {} packages", idx.components.len(), only_fod, idx.packages.len());
     fs::write(cfg.out.join("index.json"), serde_json::to_vec_pretty(&idx)?)?;
-    Ok(())
+    super::check(&cfg.out, cfg.all_files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deltas() {
+        assert!(is_delta("r/foo.dll") && is_delta("f/sub/foo.dll"));
+        assert!(!is_delta("foo.dll") && !is_delta("Amd64/UNIDRV.DLL") && !is_delta("r"));
+    }
 }

@@ -1,10 +1,9 @@
 //! Payload files that components keep compressed (optional features, mostly): `DCS\x01`, the number
 //! of blocks and the whole length, then blocks: their compressed length (plus 4), their length, LZMS data.
-use anyhow::{Context, Result, bail, ensure};
-use base64::Engine;
+use super::check::{Hashes, hashes, payload, payload_name};
+use anyhow::{Context, Result, ensure};
 use libloading::{Library, Symbol};
 use rayon::prelude::*;
-use sha2::{Digest, Sha256};
 use std::ffi::{c_int, c_void};
 use std::fs;
 use std::io::Read;
@@ -70,28 +69,15 @@ fn blocks(file: &[u8]) -> Result<Vec<(&[u8], usize)>> {
     Ok(out)
 }
 
-/// The SHA-256 that a component's manifest has for one of its files.
-fn expected_hash(manifest: &Path, name: &str) -> Result<Vec<u8>> {
-    let text = fs::read_to_string(manifest).with_context(|| manifest.display().to_string())?;
-    let doc = roxmltree::Document::parse_with_options(text.trim_start_matches('\u{feff}'), roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() })?;
-    let file = doc.root_element().children().find(|n| n.has_tag_name("file") && n.attribute("name").is_some_and(|x| x.eq_ignore_ascii_case(name))).context("not in the manifest")?;
-    let inside = |tag: &str| file.descendants().find(|n| n.tag_name().name() == tag);
-    let sha256 = inside("DigestMethod").and_then(|n| n.attribute("Algorithm")).is_some_and(|a| a.ends_with("#sha256"));
-    let value = inside("DigestValue").and_then(|n| n.text()).filter(|_| sha256).context("no SHA-256 in the manifest")?;
-    Ok(base64::engine::general_purpose::STANDARD.decode(value.trim())?)
-}
-
-fn decode(lib: &Wimlib, corpus: &Path, id: &str, path: &Path) -> Result<()> {
+fn decode(lib: &Wimlib, hashes: &Hashes, dir: &Path, path: &Path) -> Result<()> {
     let data = fs::read(path)?;
     let mut out = Vec::new();
     for (b, len) in blocks(&data)? {
         out.extend(if b.len() == len { b.to_vec() } else { lib.lzms(b, len)? });
     }
-    let name = path.file_name().unwrap().to_string_lossy();
-    if Sha256::digest(&out).as_slice() != expected_hash(&corpus.join("manifests").join(format!("{id}.manifest")), &name)? {
-        bail!("not what the manifest's hash says");
-    }
-    let tmp = path.with_file_name(format!("{name}.tmp"));
+    let hash = hashes.get(&payload_name(dir, path)).context("not in the manifest")?.as_ref().context("no hash in the manifest")?;
+    ensure!(hash.is_of(&out), "not what the manifest's hash says");
+    let tmp = path.with_file_name(format!("{}.tmp", path.file_name().unwrap().to_string_lossy()));
     fs::write(&tmp, out)?;
     Ok(fs::rename(tmp, path)?)
 }
@@ -104,17 +90,18 @@ pub fn decode_payload(corpus: &Path, lib: &Path) -> Result<()> {
     let results: Vec<(PathBuf, Result<()>)> = dirs
         .par_iter()
         .map(|dir| -> Result<Vec<_>> {
-            let id = dir.file_name().unwrap().to_string_lossy();
-            let mut out = Vec::new();
-            for e in fs::read_dir(dir)? {
-                let p = e?.path();
+            let mut found = Vec::new();
+            for p in payload(dir)? {
                 let mut magic = [0; 4];
-                if p.is_file() && fs::File::open(&p)?.read_exact(&mut magic).is_ok() && magic == MAGIC {
-                    let r = decode(&lib, corpus, &id, &p);
-                    out.push((p, r));
+                if fs::File::open(&p)?.read_exact(&mut magic).is_ok() && magic == MAGIC {
+                    found.push(p);
                 }
             }
-            Ok(out)
+            if found.is_empty() {
+                return Ok(vec![]);
+            }
+            let hashes = hashes(corpus, &dir.file_name().unwrap().to_string_lossy())?;
+            Ok(found.into_iter().map(|p| (p.clone(), decode(&lib, &hashes, dir, &p))).collect())
         })
         .collect::<Result<Vec<_>>>()?
         .into_iter()
