@@ -16,6 +16,7 @@ pub mod catalog;
 mod classes;
 mod components;
 mod declared;
+mod generics;
 mod items;
 mod link;
 mod naming;
@@ -449,6 +450,7 @@ fn merge(facts: &Facts, clock: &mut Clock) -> Catalog {
             }
         }
     }
+    generics::merge(&facts.winmd, &facts.headers.sdk_version, &mut items);
     registrations::name_stub_classes(&mut items);
     eprintln!("names from symbols: {} by the IID's own, {} by patterns", by_symbols[1], by_symbols[0]);
     clock.lap("names");

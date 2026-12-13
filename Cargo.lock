@@ -305,9 +305,11 @@ dependencies = [
  "anyhow",
  "commie-core",
  "commie-facts",
+ "hex",
  "rayon",
  "serde",
  "serde_json",
+ "sha1",
 ]
 
 [[package]]

@@ -182,7 +182,8 @@ impl Item {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct NameEvidence {
-    /// `symbol` (the GUID's own) or the pattern most binaries follow.
+    /// `symbol` (the GUID's own), `iid` (a generic instance's, a hash of its name) or the pattern
+    /// most binaries follow.
     pub rule: String,
     pub votes: u32,
     pub of: u32,

@@ -181,7 +181,7 @@ fn definition(name: &str, params: &[String]) -> String {
     }
 }
 
-fn winrt_method(m: &WMethod) -> Method {
+pub fn winrt_method(m: &WMethod) -> Method {
     Method {
         slot: m.offset / 8,
         name: m.name.clone(),
@@ -387,7 +387,7 @@ mod tests {
             factories: vec![],
             activatable: false,
         };
-        let file = |path: &str, interfaces, c| WinmdFile { comp: Some("c".into()), path: path.into(), interfaces, classes: vec![c] };
+        let file = |path: &str, interfaces, c| WinmdFile { comp: Some("c".into()), path: path.into(), interfaces, classes: vec![c], ..Default::default() };
         let facts = WinmdFacts {
             files: vec![
                 file(r"three\m.winmd", vec![iface("M.IButton", "3")], class(&["M.IButton"])),

@@ -29,6 +29,10 @@ pub struct WinmdFile {
     pub path: String,
     pub interfaces: Vec<WInterface>,
     pub classes: Vec<WClass>,
+    /// (name, underlying type)
+    pub enums: Vec<(String, String)>,
+    /// (name, types of the fields)
+    pub structs: Vec<(String, Vec<String>)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -254,11 +258,21 @@ fn extract(path: &Path) -> Result<WinmdFile> {
                     activatable: !activatable_attrs.is_empty(),
                 });
             }
+            TypeCategory::Enum => {
+                // (`value__`, then the constants.)
+                if let Some(f) = td.fields().next() {
+                    out.enums.push((full(&td), fmt_ty(&f.ty())));
+                }
+            }
+            // (API contracts are structs without fields.)
+            TypeCategory::Struct if td.fields().next().is_some() => out.structs.push((full(&td), td.fields().map(|f| fmt_ty(&f.ty())).collect())),
             _ => {}
         }
     }
     out.interfaces.sort_by(|a, b| a.name.cmp(&b.name));
     out.classes.sort_by(|a, b| a.name.cmp(&b.name));
+    out.enums.sort();
+    out.structs.sort();
     Ok(out)
 }
 

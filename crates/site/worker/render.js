@@ -248,7 +248,8 @@ function entityBody(e) {
   }
   if (e.name_from) {
     const f = e.name_from;
-    h += `<p class="sources">Name from ${f.rule === 'symbol' ? 'the IID’s own symbol' : `implementers’ or callers’ symbols (${esc(f.rule)})`}, ${f.votes} of ${f.of} occurrences.</p>`;
+    h += f.rule === 'iid' ? '<p class="sources">Name proven by the IID, a hash of the generic definition and the type arguments.</p>'
+      : `<p class="sources">Name from ${f.rule === 'symbol' ? 'the IID’s own symbol' : `implementers’ or callers’ symbols (${esc(f.rule)})`}, ${f.votes} of ${f.of} occurrences.</p>`;
   }
   if (e.sources && e.sources.length) h += `<p class="sources">Sources: ${e.sources.map(esc).join(', ')}</p>`;
   return h;

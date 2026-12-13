@@ -142,7 +142,7 @@ compilation (`base_guids`). `aw_macros` lists the names that headers `#define` t
 
 The SDK's `UnionMetadata/Windows.winmd` and the 222 `.winmd` files that Windows' components install (Windows App SDK,
 WinUI 2, `WindowsUdk`, the shell's apps): interfaces and delegates (IID, slots, parameter names), runtime classes
-(default, static and factory interfaces). File by file, because unrelated ones declare types of the same names.
+(default, static and factory interfaces), and what enums and structs are made of. File by file, because unrelated ones declare types of the same names.
 
 ### `typelibs`
 
@@ -259,6 +259,13 @@ change. Runtime classes have no GUID: two of one name are the same class if they
 have what either version has; else they are unrelated (WinUI 2's and 3's `NavigationView`). Names in a file mean what
 the same file declares.
 
+**Generic instances** (`generics.rs`): nothing declares most `IVector<Foo>`s, but their methods are the generic
+definition's, with the arguments put in. Their IIDs are hashes of the definition's IID and the arguments' type
+signatures, so a name can be proven: 15,216 are. Private types aren't in metadata, but an interface's signature is its IID, a
+class's is its default interface's, and an enum's is one of two. IIDs whose names aren't proven are searched for among all instances of
+all known types, nested ones included; that names 341 that nothing else does. In all, 16,737 instances get
+methods this way. Headers, proxies and implementations have names for 15,339 of those methods, and all agree.
+
 **Registrations are kept verbatim**, on the object they are about: an object's keys, its ProgIDs',
 its AppID's executables', its WinRT server's. The 64- and 32-bit copies of the same keys are one row.
 
@@ -301,7 +308,7 @@ right. With build 26300 and SDK 10.0.28000:
 | Length | 99.96% | 98.82% where likely exact; upper bounds are exact 83.16% of the time |
 | Base | 98.99% | 95.51% |
 | Method names | 99.97% | 99.83% |
-| C++ parameter types | 97.46% | 97.72% |
+| C++ parameter types | 97.89% | 97.97% |
 
 ## Site
 
