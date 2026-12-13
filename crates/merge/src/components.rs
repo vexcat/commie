@@ -28,7 +28,9 @@ impl<'a> Components<'a> {
             Some((id, _)) => (id.as_str(), self.describe(id)),
             // (Facts from different builds: still say where it came from.)
             None => {
-                self.used.push(Component { id: id.into(), name: id.into(), features: vec![], editions: vec![], on_demand: false });
+                // (An id ends in version, language and hash.)
+                let version = id.rsplit('_').nth(2).unwrap_or("unknown").into();
+                self.used.push(Component { id: id.into(), name: id.into(), version, features: vec![], editions: vec![], on_demand: false });
                 return self.used.len() as u32 - 1;
             }
         };
@@ -44,6 +46,7 @@ impl<'a> Components<'a> {
         Component {
             id: id.into(),
             name: c.name.clone(),
+            version: c.version.clone(),
             features,
             editions: if c.editions.len() < all { c.editions.iter().map(|&i| self.facts.editions[i as usize].clone()).collect() } else { vec![] },
             on_demand: c.editions.is_empty() && !c.fod.is_empty(),

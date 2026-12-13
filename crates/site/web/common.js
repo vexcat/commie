@@ -9,6 +9,8 @@ function fnv1a(s) {
   return h;
 }
 
+const shard = s => (fnv1a(s) & 0xff).toString(16).padStart(2, '0');
+
 // Lookups over data files. fetchFile(path) gives the Response for a path under /data/.
 // Files are kept for as long as the returned object is.
 export function reader(fetchFile) {
@@ -52,7 +54,7 @@ export function reader(fetchFile) {
   // Ids of the items with this name or alias, in any case.
   async function byName(name) {
     const lc = name.toLowerCase();
-    const m = await file(`n/${(fnv1a(lc) & 0xff).toString(16).padStart(2, '0')}.json.gz`) || {};
+    const m = await file(`n/${shard(lc)}.json.gz`) || {};
     return Object.hasOwn(m, lc) ? m[lc] : [];
   }
 
@@ -62,7 +64,13 @@ export function reader(fetchFile) {
     return Object.entries(m).filter(([k]) => k.startsWith(g));
   }
 
-  return { file, required, meta, entity, byName, byGuid };
+  // Id of the implementation with its main vftable at rva (hex) of a file (component/version/path).
+  async function byPlace(path, rva) {
+    const m = await file(`i/${shard(path)}.json.gz`) || {};
+    return Object.hasOwn(m, path) && Object.hasOwn(m[path], rva) ? m[path][rva] : null;
+  }
+
+  return { file, required, meta, entity, byName, byGuid, byPlace };
 }
 
 // GUIDs as the data has them: lowercase, no braces.

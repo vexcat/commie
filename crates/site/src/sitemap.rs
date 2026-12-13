@@ -1,4 +1,4 @@
-//! What crawlers read: `robots.txt`, and every page's URL in `sitemap.xml`.
+//! What crawlers read: `robots.txt`, and every item's page in `sitemap.xml`.
 use anyhow::{Result, ensure};
 use std::collections::BTreeSet;
 use std::fmt::Write;

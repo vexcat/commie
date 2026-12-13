@@ -1,11 +1,11 @@
-// Cloudflare Worker: renders the page of a GUID or WinRT type from the data files, and passes
+// Cloudflare Worker: renders the page of a GUID, WinRT type or implementation from the data files, and passes
 // /data/ through. (/static/, robots.txt and the sitemaps are served without it: see wrangler.toml.)
 //
 // Responses are kept by Workers Cache, which sits in front of this and is keyed by path, query and
 // Worker version, but not by host: nothing here may depend on the request's host. A deployment
 // (which is also how data changes) starts with an empty cache, so anything may stay in it for long.
 import { normGuid, reader, urlOf } from '../web/common.js';
-import { choicePage, guidPage, homePage, itemPage, missingPage, shell } from './render.js';
+import { choicePage, guidPage, homePage, implementationPage, itemPage, missingPage, shell } from './render.js';
 
 const EDGE_SECONDS = 30 * 24 * 3600;
 
@@ -49,6 +49,13 @@ async function route(url, data) {
     if (pick.length > 1) return choicePage(m[1], pick);
     // Spelled differently, or a type that has a GUID: that lives at its GUID URL.
     return redirect(urlOf(pick[0]));
+  }
+  if ((m = path.match(/^\/impl\/(.+)\/(?:0x)?0*([0-9a-f]+)\/?$/i))) {
+    // Mirrors file_key() in ../src/implementations.rs.
+    const id = await data.byPlace(m[1].toLowerCase().replace(/%/g, '').replace(/\\/g, '/'), m[2].toLowerCase());
+    if (id === null) return missingPage();
+    const e = await data.entity(id);
+    return path === decodeURIComponent(e.url) ? implementationPage(e) : redirect(e.url);
   }
   return missingPage();
 }

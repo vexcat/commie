@@ -31,9 +31,9 @@ pub struct Class<'a> {
 }
 
 pub struct Entry<'a> {
-    /// `None`: blind aggregation.
+    /// `None`: any other (blind aggregation, or a QueryInterface that doesn't look).
     pub iid: Option<&'a str>,
-    /// `simple` (the subobject at `offset`), `aggregate`, `blind_aggregate`, `tear_off`,
+    /// `simple` (the subobject at `offset`, if that is known), `aggregate`, `blind_aggregate`, `tear_off`,
     /// `cached_tear_off`, `break`, `no_interface`, `func` (`handler`).
     pub kind: &'static str,
     pub offset: Option<u64>,
@@ -63,6 +63,12 @@ pub struct Vft<'a> {
 pub type Slots<'a> = Vec<Option<&'a str>>;
 
 impl Class<'_> {
+    /// Its main vftable: the one where the object starts. (If there are several, the one for no
+    /// base in particular.)
+    pub fn main_vftable(&self) -> Option<&Vft<'_>> {
+        self.vftables.iter().min_by_key(|v| (v.offset, v.target.is_some()))
+    }
+
     /// The vftable of the subobject at `offset`: the only one there, else the one named for
     /// an interface found there (`names`), else the primary vftable at offset 0.
     pub fn vftable_at(&self, offset: u64, names: &[&str]) -> Option<&Vft<'_>> {
@@ -356,17 +362,22 @@ fn queried<'a>(file: &'a QiFile, vft: Option<&'a VftFile>, mapped: &BTreeSet<&st
         if !done.insert(name.clone()) {
             continue;
         }
-        let entries = c
+        let mut entries: Vec<Entry> = c
             .entries
             .iter()
             .filter(|e| e.mask.is_none())
             .map(|e| {
                 // Another object: made by a call (`operator new()`, ...), or held in a field.
                 let made = e.other.as_deref().is_some_and(|o| o.contains("()"));
-                let kind = if e.offset.is_some() { "simple" } else if made { "tear_off" } else { "aggregate" };
+                // (Its own, but where that part of the object sits isn't known.)
+                let unplaced = e.other.as_deref().is_some_and(|o| o.starts_with("subobject "));
+                let kind = if e.offset.is_some() || unplaced { "simple" } else if made { "tear_off" } else { "aggregate" };
                 Entry { iid: Some(&e.iid), kind, offset: e.offset.map(|o| o as u64), handler: None, via: None }
             })
             .collect();
+        if let Some(o) = c.any {
+            entries.push(Entry { iid: None, kind: "simple", offset: Some(o as u64), handler: None, via: None });
+        }
         let vftables = c
             .vftables
             .iter()

@@ -1,4 +1,5 @@
-//! The site: one JSON record per item with a page ([`pages`]), the indexes the client searches
+//! The site: one JSON record per item with a page ([`pages`]) and per implementation
+//! ([`implementations`]), the indexes the client searches
 //! ([`index`]), the sitemap ([`sitemap`]), and the static files around them, ready to publish. The
 //! worker (`worker/`) makes HTML pages of the records.
 //!
@@ -10,8 +11,10 @@
 //!   e/<n>          item records, ids batch_starts[n]..
 //!   c/<n>          name catalog chunks: [[name, kind, url], ...]
 //!   g/<xx>         GUID -> [id, ...], xx = first 2 hex digits
+//!   i/<xx>         implementations' file (component/version/path) -> {vftable RVA: id}, xx = fnv1a & 0xff
 //!   n/<xx>         lowercase exact name -> [id, ...], xx = fnv1a & 0xff
 //!   t/<hex>        trigram -> delta-encoded name ids, hex = the trigram's first two characters
+mod implementations;
 mod index;
 mod output;
 mod pages;
@@ -19,6 +22,7 @@ mod sitemap;
 
 use anyhow::Result;
 use commie_merge::catalog::{Catalog, Item, Kind};
+use implementations::Implementations;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -50,6 +54,8 @@ struct Pages<'a> {
     items: Vec<u32>,
     /// Item -> URL.
     urls: Vec<Option<String>>,
+    /// Their pages come after the items'.
+    implementations: Implementations<'a>,
 }
 
 impl<'a> Pages<'a> {
@@ -64,8 +70,10 @@ pub fn run(catalog: &Path, out: &Path, url: Option<&str>) -> Result<()> {
     let catalog: Catalog = commie_core::load(catalog)?;
     let urls: Vec<Option<String>> = catalog.items.iter().map(href).collect();
     let items = (0..urls.len() as u32).filter(|&i| urls[i as usize].is_some()).collect();
-    let pages = Pages { catalog: &catalog, items, urls };
-    eprintln!("{} pages; {} types without a GUID have none", pages.items.len(), catalog.items.len() - pages.items.len());
+    let pages = Pages { catalog: &catalog, items, urls, implementations: Implementations::new(&catalog) };
+    eprintln!("{} pages of items; {} types without a GUID have none", pages.items.len(), catalog.items.len() - pages.items.len());
+    let (n, without) = (pages.implementations.all.len(), pages.implementations.of_class.iter().filter(|p| p.is_none()).count());
+    eprintln!("{n} pages of implementations; {without} classes without a known main vftable have none");
 
     // Into a fresh directory, then swapped in: a failed build leaves the old site alone.
     let mut w = output::Writer::new(&out.join("data.new"))?;
@@ -75,6 +83,7 @@ pub fn run(catalog: &Path, out: &Path, url: Option<&str>) -> Result<()> {
     for (_, e, _) in pages.iter() {
         *counts.entry(e.kind().name()).or_default() += 1;
     }
+    counts.insert("implementation", pages.implementations.all.len());
     let meta = json!({
         "sdk": catalog.sdk,
         "windows": catalog.build,
@@ -95,6 +104,7 @@ pub fn run(catalog: &Path, out: &Path, url: Option<&str>) -> Result<()> {
     for (name, content) in STATIC {
         std::fs::write(out.join("static").join(name), content)?;
     }
+    // (Not implementations: their pages ask not to be indexed.)
     sitemap::write(out, origin, pages.iter().map(|(_, _, url)| url).collect())?;
     eprintln!("{names} names; {} data files, {:.1} MiB compressed", w.files, w.bytes as f64 / 1048576.0);
     eprintln!("{counts:?}");

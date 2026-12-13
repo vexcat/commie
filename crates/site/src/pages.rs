@@ -1,6 +1,7 @@
-//! Item records, as `web/app.js` renders them.
+//! Items' and implementations' records, as `worker/render.js` renders them.
 use crate::Pages;
-use commie_merge::catalog::{Catalog, Class, Extent, Item, ItemId, Kind, Named, Registration, Typed};
+use crate::implementations::Implementation;
+use commie_merge::catalog::{Answer, Catalog, Class, Extent, Found, Item, ItemId, Kind, Named, Registration, Typed};
 use rayon::prelude::*;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -13,9 +14,10 @@ const MAX_PROXY_FOR: usize = 500;
 /// Relations that items' pages show from the other end.
 struct Reverse<'a> {
     /// Interface -> classes answering it, and how.
-    implementers: HashMap<ItemId, Vec<(&'a Class, &'a str)>>,
+    /// (Classes are indices into [`Catalog::classes`].)
+    implementers: HashMap<ItemId, Vec<(usize, &'a str)>>,
     /// Coclass -> classes implementing it.
-    classes: HashMap<ItemId, Vec<&'a Class>>,
+    classes: HashMap<ItemId, Vec<usize>>,
     /// Interface -> coclasses that type libraries list it in.
     coclasses: HashMap<ItemId, Vec<ItemId>>,
     /// Interface -> runtime classes whose default one it is.
@@ -27,14 +29,14 @@ struct Reverse<'a> {
 impl<'a> Reverse<'a> {
     fn new(c: &'a Catalog) -> Self {
         let mut r = Reverse { implementers: HashMap::new(), classes: HashMap::new(), coclasses: HashMap::new(), default_for: HashMap::new(), guids: HashMap::new() };
-        for k in &c.classes {
+        for (n, k) in c.classes.iter().enumerate() {
             for a in &k.interfaces {
                 if let Some(i) = a.interface {
-                    r.implementers.entry(i).or_default().push((k, &a.kind));
+                    r.implementers.entry(i).or_default().push((n, &a.kind));
                 }
             }
             if let Some(i) = k.coclass {
-                r.classes.entry(i).or_default().push(k);
+                r.classes.entry(i).or_default().push(n);
             }
         }
         for (i, e) in c.items.iter().enumerate() {
@@ -53,8 +55,12 @@ impl<'a> Reverse<'a> {
             }
         }
         for v in r.implementers.values_mut() {
-            v.sort_by_key(|(k, how)| (k.coclass.is_none(), &k.name, &k.file, *how));
-            v.dedup_by_key(|(k, how)| (k.coclass, &k.name, &k.file, *how));
+            let key = |&(n, how): &(usize, &'a str)| {
+                let k = &c.classes[n];
+                (k.coclass.is_none(), &k.name, &k.file, k.vftable, k.coclass, how)
+            };
+            v.sort_by_key(key);
+            v.dedup_by_key(|x| key(x));
         }
         r
     }
@@ -167,10 +173,14 @@ impl<'p, 'a> Page<'p, 'a> {
             .collect()
     }
 
+    /// What a class answers: a COM map in its order, anything else by offset.
     fn class(&mut self, c: &'a Class) -> Value {
-        let rows: Vec<Value> = c
-            .interfaces
-            .iter()
+        let mut answers: Vec<&Answer> = c.interfaces.iter().collect();
+        if c.found != Found::ComMap {
+            answers.sort_by_key(|a| (a.interface.is_none(), a.offset.is_none(), a.offset));
+        }
+        let rows: Vec<Value> = answers
+            .into_iter()
             .map(|a| {
                 let mut v = serde_json::to_value(a).unwrap();
                 let o = v.as_object_mut().unwrap();
@@ -181,7 +191,39 @@ impl<'p, 'a> Page<'p, 'a> {
                 v
             })
             .collect();
-        json!({"class": c.name, "file": c.file, "component": self.component(c.component), "found": c.found, "interfaces": rows})
+        json!({"class": c.name, "found": c.found, "partial": c.partial, "interfaces": rows})
+    }
+
+    /// Classes whose vftables were folded and that answer the same are listed as one.
+    fn implementation(mut self, page: usize, i: &'a Implementation<'a>) -> Value {
+        let mut classes: Vec<(Vec<&str>, Value)> = Vec::new();
+        for c in &i.classes {
+            let mut v = self.class(c);
+            let o = v.as_object_mut().unwrap();
+            o.remove("class");
+            if let Some(g) = c.coclass.and_then(|i| self.by_guid(i)) {
+                o.insert("clsid".into(), json!(g));
+            }
+            match classes.iter_mut().find(|(_, same)| *same == v) {
+                Some((names, _)) if names.contains(&c.name.as_str()) => {}
+                Some((names, _)) => names.push(&c.name),
+                None => classes.push((vec![&c.name], v)),
+            }
+        }
+        let classes: Vec<Value> = classes
+            .into_iter()
+            .map(|(names, mut v)| {
+                v["names"] = json!(names);
+                v
+            })
+            .collect();
+        let c = i.classes[0];
+        let version = &self.pages.catalog.components[c.component as usize].version;
+        json!({
+            "id": page, "kind": "implementation", "name": c.name, "url": i.url,
+            "component": self.component(c.component), "version": version, "file": c.file, "rva": i.rva,
+            "classes": classes, "gnames": self.gnames,
+        })
     }
 
     fn record(mut self, page: usize, id: ItemId) -> Map<String, Value> {
@@ -237,11 +279,20 @@ impl<'p, 'a> Page<'p, 'a> {
             put("proxy_for_count", json!(e.proxy_for.len()));
             put("proxy_for", e.proxy_for.iter().take(MAX_PROXY_FOR).filter_map(|&i| self.by_guid(i)).map(|g| json!(g)).collect());
         }
-        put("classes", reverse.classes.get(&id).into_iter().flatten().map(|c| self.class(c)).collect());
+        let classes = reverse.classes.get(&id).into_iter().flatten().map(|&n| {
+            let c = &self.pages.catalog.classes[n];
+            let mut v = self.class(c);
+            v["file"] = json!(c.file);
+            v["component"] = self.component(c.component);
+            v["url"] = json!(self.pages.implementations.url(n));
+            v
+        });
+        put("classes", classes.collect());
         if let Some(v) = reverse.implementers.get(&id) {
-            let rows = v.iter().take(MAX_IMPLEMENTERS).map(|(c, how)| {
+            let rows = v.iter().take(MAX_IMPLEMENTERS).map(|&(n, how)| {
+                let c = &self.pages.catalog.classes[n];
                 let clsid = c.coclass.and_then(|i| self.by_guid(i));
-                json!({"class": c.name, "file": c.file, "kind": how, "found": c.found, "clsid": clsid})
+                json!({"class": c.name, "file": c.file, "kind": how, "found": c.found, "clsid": clsid, "url": self.pages.implementations.url(n)})
             });
             put("implementers", rows.collect());
             put("implementers_count", json!(v.len()));
@@ -264,15 +315,11 @@ impl<'p, 'a> Page<'p, 'a> {
 /// Serialized, in page order.
 pub fn records(pages: &Pages) -> Vec<Vec<u8>> {
     let reverse = Reverse::new(pages.catalog);
-    pages
-        .items
-        .par_iter()
-        .enumerate()
-        .map(|(p, &i)| {
-            let page = Page { pages, reverse: &reverse, links: BTreeMap::new(), gnames: BTreeMap::new() };
-            serde_json::to_vec(&page.record(p, i)).unwrap()
-        })
-        .collect()
+    let page = || Page { pages, reverse: &reverse, links: BTreeMap::new(), gnames: BTreeMap::new() };
+    let items = pages.items.par_iter().enumerate().map(|(p, &i)| serde_json::to_vec(&page().record(p, i)).unwrap());
+    let first = pages.items.len();
+    let implementations = pages.implementations.all.par_iter().enumerate().map(|(n, i)| serde_json::to_vec(&page().implementation(first + n, i)).unwrap());
+    items.chain(implementations).collect()
 }
 
 #[cfg(test)]

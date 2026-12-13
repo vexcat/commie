@@ -25,7 +25,7 @@ mod spelling;
 mod typelibs;
 
 use anyhow::{Context, Result};
-use catalog::{Answer, Catalog, Class, Extent, Interface, Item, Kind, NameEvidence, Proxy, Ref, Shape};
+use catalog::{Answer, Catalog, Class, Extent, Found, Interface, Item, Kind, NameEvidence, Proxy, Ref, Shape};
 use commie_core::guid::IUNKNOWN;
 use commie_facts as facts;
 use components::Components;
@@ -315,9 +315,13 @@ fn implementations(files: &[classes::File], comps: &mut Components, items: &[Ite
                 here.flat_map(|&i| std::iter::once(&items[i as usize].name).chain(&items[i as usize].aliases)).map(String::as_str).collect()
             };
             let coclass = c.clsid.and_then(|g| coclass.get(g)).copied();
-            let interfaces = c
-                .entries
+            // ATL answers IUnknown before it looks at the map, with the first entry's subobject.
+            let unknown = c.entries.first().filter(|e| c.found == Found::ComMap && e.kind == "simple" && e.via.is_none());
+            let unknown = unknown.filter(|_| c.entries.iter().all(|e| e.iid != Some(IUNKNOWN)));
+            let unknown = unknown.map(|e| classes::Entry { iid: Some(IUNKNOWN), kind: "simple", offset: e.offset, handler: None, via: None });
+            let interfaces = unknown
                 .iter()
+                .chain(&c.entries)
                 .map(|e| {
                     let id = e.iid.and_then(|g| ids.get(g)).copied();
                     // IUnknown's slots are the wrapper's; the rest are the class's own.
@@ -332,7 +336,7 @@ fn implementations(files: &[classes::File], comps: &mut Components, items: &[Ite
                     Answer { interface: id, kind: e.kind.into(), offset: e.offset, handler: e.handler.clone(), via: e.via.map(String::from), functions }
                 })
                 .collect();
-            out.push(Class { name: c.name.clone(), component: comps.get(f.comp), file: f.path.into(), found: c.found, coclass, partial: c.partial, interfaces });
+            out.push(Class { name: c.name.clone(), component: comps.get(f.comp), file: f.path.into(), vftable: c.main_vftable().map(|v| v.rva), found: c.found, coclass, partial: c.partial, interfaces });
         }
     }
     out

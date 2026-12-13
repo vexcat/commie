@@ -68,6 +68,13 @@ pub fn write(pages: &Pages, w: &mut Writer) -> Result<usize> {
     }
     w.json(guids.into_iter().map(|(k, m)| (format!("g/{k}"), json!(m))).collect())?;
     w.json(exact.into_iter().map(|(k, m)| (format!("n/{k:02x}"), json!(m))).collect())?;
+
+    let mut files: BTreeMap<u32, BTreeMap<&str, BTreeMap<String, usize>>> = BTreeMap::new();
+    for (n, i) in pages.implementations.all.iter().enumerate() {
+        let shard = files.entry(fnv1a(&i.file) & 0xff).or_default();
+        shard.entry(&i.file).or_default().insert(format!("{:x}", i.rva), pages.items.len() + n);
+    }
+    w.json(files.into_iter().map(|(k, m)| (format!("i/{k:02x}"), json!(m))).collect())?;
     Ok(names.len())
 }
 

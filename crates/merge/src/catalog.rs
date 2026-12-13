@@ -25,6 +25,7 @@ pub struct Catalog {
 pub struct Component {
     pub id: String,
     pub name: String,
+    pub version: String,
     /// What has to be installed for it, unless it is part of the base install.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub features: Vec<Feature>,
@@ -369,6 +370,10 @@ pub struct Class {
     pub name: String,
     pub component: u32,
     pub file: String,
+    /// RVA of its main vftable, which tells it from the file's other classes. (Not always: the
+    /// linker folds identical vftables.) `None`: where its vftables belong isn't known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vftable: Option<u32>,
     pub found: Found,
     /// The coclass it implements.
     #[serde(default, skip_serializing_if = "Option::is_none")]

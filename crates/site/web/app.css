@@ -45,6 +45,8 @@ h1.g { font-family: ui-monospace, Consolas, monospace; font-size:1.3rem; }
 ul.cols { columns: 2 28rem; }
 .un { color: var(--mut); font-style: italic; font-weight: normal; }
 p.note { color: var(--mut); font-size: .9em; }
+.vt.place { width:auto; margin-bottom:1rem; }
+.vt.place td:nth-child(-n+3) { color:inherit; white-space:normal; overflow-wrap:anywhere; }
 ol.impl { margin:.25rem 0; padding-left:2.5rem; }
 .vt.atl details summary { cursor:pointer; color:var(--mut); }
 .vt.reg td.rv .key { margin:.15rem 0; }

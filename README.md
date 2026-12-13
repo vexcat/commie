@@ -259,7 +259,8 @@ are used.
 
 **Implementing classes** (`classes.rs`) are put together from COM maps, executed QueryInterfaces and
 vftables. A class's interface pairs with the vftable at its offset, if everything the class
-answers fits its vftables.
+answers fits its vftables. COM maps don't list IUnknown; it is added where ATL finds it, at the first entry
+(executed QueryInterfaces of the same classes say so 5,918 times, and something else 6 times).
 
 **Undeclared interfaces** are reconstructed (`reconstruct.rs`):
 
@@ -284,24 +285,25 @@ right. With build 26300 and SDK 10.0.28000:
 
 ## Site
 
-Flattens vtables, turns relations around (an interface's implementers), and writes the records and
+Flattens vtables, turns relations around (an interface's implementers), puts classes at the same place on one page, and writes the records and
 indexes. It decides nothing about the data. Everything under `out/site/data` is `*.json.gz` except `meta.json`:
 
 | Path | Contents |
 |---|---|
 | `meta.json` | counts, `batch_starts`, `catalog_chunk`, `url` (`--url`) |
-| `e/<n>` | item records (~256 KiB uncompressed); record `id` is in batch *n* where `batch_starts[n] <= id` |
+| `e/<n>` | item records, then implementations' (~256 KiB uncompressed); record `id` is in batch *n* where `batch_starts[n] <= id` |
 | `c/<n>` | name catalog `[name, kind, url]`, ordered by (length, name); `catalog_chunk` rows per file |
 | `t/<hex>` | trigram → delta-encoded name ids; file = hex of the trigram's first two UTF-8 chars |
+| `i/<xx>` | implementations: `component/version/path` → { main vtable's RVA: record id }; `xx` = FNV-1a(key) & 0xff |
 | `g/<xx>` | GUID → record ids; `xx` = first two hex digits of the GUID string |
 | `n/<xx>` | lowercase exact name/alias → record ids (backs `/winrt/` and short queries); `xx` = FNV-1a(name) & 0xff |
 
-Pages are HTML, rendered by the worker (`crates/site/worker`) from `g/` or `n/` and `e/`. Searching happens in the
+Pages are HTML, rendered by the worker (`crates/site/worker`) from `g/`, `n/` or `i/` and `e/`. Searching happens in the
 browser (`crates/site/web/app.js`), which reads the same static files and decompresses them with
 `DecompressionStream('gzip')`, so they are served as-is. `crates/site/web/common.js` is what both use.
 
 Beside `data/` go `robots.txt` and, if `--url` says where the site will be published, `sitemap.xml`: an index of
-`sitemap/<n>.xml`, which list every page (50,000 each, the protocol's limit). Pages then also have canonical links.
+`sitemap/<n>.xml`, which list every page but implementations' (50,000 each, the protocol's limit). Pages then also have canonical links.
 
 Routes:
 
@@ -309,6 +311,12 @@ Routes:
   (e.g. a property-key format ID), all of them are shown. Other spellings (uppercase, braces) redirect to it.
 * `/winrt/<name>`: WinRT types without a GUID (runtime classes are identified by name). A WinRT
   type that has a GUID redirects to `/g/`.
+* `/impl/<component>/<version>/<path>/<rva>`: a class with a QueryInterface, by the component and file it is in
+  and the RVA of its main vtable (where the object starts), in hex; with every IID it answers and the offsets. The
+  path is the installed one, with slashes and without `%`: `systemroot/system32/combase.dll`. Classes that share a
+  vtable (the linker folds identical ones) share a page. Base classes whose vtables can't be placed (1%) have none. RVAs and
+  versions change with the build, so these URLs do too. Interfaces and coclasses link here; search doesn't
+  find them, and they are `noindex` and not in the sitemap.
 * `/?q=`: search. Method hits link to `/g/<guid>#m-<Method>`.
 * Anything else is a 404. For an unknown GUID or name, the browser then searches for it.
 

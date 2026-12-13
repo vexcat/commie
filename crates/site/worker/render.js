@@ -1,4 +1,4 @@
-// HTML of the pages: one item's, a shared GUID's, the home page. Records: see ../src/pages.rs.
+// HTML of the pages: one item's, a shared GUID's, an implementation's, the home page. Records: see ../src/pages.rs.
 import { esc, renderResults, urlOf } from '../web/common.js';
 
 function hex(n) { return '0x' + n.toString(16).toUpperCase(); }
@@ -179,24 +179,33 @@ function renderProxies(e) {
 const ANSWERS = { simple: '', aggregate: 'aggregate', blind_aggregate: 'blind aggregate', tear_off: 'tear-off',
   cached_tear_off: 'cached tear-off', break: 'break', no_interface: 'no interface', func: 'function' };
 const FOUND = { com_map: 'ATL COM map', qi_search: 'QITAB', code: 'QueryInterface code' };
+const classHtml = (name, url) => url ? `<a href="${esc(url)}"><code>${esc(name)}</code></a>` : `<code>${esc(name)}</code>`;
+
+// What a class's QueryInterface answers.
+function answersTable(c, e) {
+  const functions = c.interfaces.some(i => i.functions);
+  const rows = c.interfaces.map(i => {
+    const what = [ANSWERS[i.kind] ?? i.kind, i.handler ? `<code>${esc(i.handler)}</code>` : '', i.via ? `via <code>${esc(i.via)}</code>` : ''].filter(x => x).join(' ');
+    const fs = i.functions || [];
+    const impl = fs.length
+      ? `<details><summary>${fs.length} method${fs.length > 1 ? 's' : ''}</summary><ol start="3" class="impl">${fs.map(f => `<li>${f ? `<code>${esc(f)}</code>` : '<span class="un">unknown</span>'}</li>`).join('')}</ol></details>` : '';
+    const offset = i.offset != null ? hex(i.offset) : i.kind === 'simple' ? '<span class="un">unknown</span>' : '';
+    return `<tr class="own"><td>${i.iid ? guidHtml(i.iid, e) : '<span class="un">any</span>'}</td><td>${what}</td><td>${offset}</td>${functions ? `<td>${impl}</td>` : ''}</tr>`;
+  }).join('');
+  return (c.partial ? '<p class="note">Its QueryInterface could not be followed everywhere: it may answer more than this.</p>' : '')
+    + `<table class="vt atl"><thead><tr><th>Interface</th><th>Entry</th><th>Offset</th>${functions ? '<th>Implementation</th>' : ''}</tr></thead><tbody>${rows}</tbody></table>`;
+}
+
 function renderClasses(e) {
   let h = '';
   for (const c of e.classes || []) {
-    const rows = c.interfaces.map(i => {
-      const what = [ANSWERS[i.kind] ?? i.kind, i.handler ? `<code>${esc(i.handler)}</code>` : '', i.via ? `via <code>${esc(i.via)}</code>` : ''].filter(x => x).join(' ');
-      const fs = i.functions || [];
-      const impl = fs.length
-        ? `<details><summary>${fs.length} method${fs.length > 1 ? 's' : ''}</summary><ol start="3" class="impl">${fs.map(f => `<li>${f ? `<code>${esc(f)}</code>` : '<span class="un">unknown</span>'}</li>`).join('')}</ol></details>` : '';
-      return `<tr class="own"><td>${i.iid ? guidHtml(i.iid, e) : '<span class="un">any</span>'}</td><td>${what}</td><td>${i.offset != null ? hex(i.offset) : ''}</td><td>${impl}</td></tr>`;
-    }).join('');
-    h += `<h3>Implementation</h3><p><code>${esc(c.class)}</code> in <code>${esc(c.file)}</code> (${FOUND[c.found]}) &middot; ${componentHtml(c.component)}</p>`
-      + `<table class="vt atl"><thead><tr><th>Interface</th><th>Entry</th><th>Offset</th><th>Implementation</th></tr></thead><tbody>${rows}</tbody></table>`;
+    h += `<h3>Implementation</h3><p>${classHtml(c.class, c.url)} in <code>${esc(c.file)}</code> (${FOUND[c.found]}) &middot; ${componentHtml(c.component)}</p>${answersTable(c, e)}`;
   }
   const ib = e.implementers;
   if (ib) {
     const more = e.implementers_count > ib.length ? ` (first ${ib.length} of ${e.implementers_count})` : '';
     h += `<h3>Implementations${more}</h3><table class="vt"><thead><tr><th>Class</th><th>CLSID</th><th>File</th><th>Entry</th><th>Found in</th></tr></thead><tbody>${ib.map(r =>
-      `<tr class="own"><td><code>${esc(r.class)}</code></td><td>${r.clsid ? guidHtml(r.clsid, e) : ''}</td><td><code>${esc(r.file)}</code></td><td>${esc(ANSWERS[r.kind] ?? r.kind)}</td><td>${esc(FOUND[r.found])}</td></tr>`).join('')}</tbody></table>`;
+      `<tr class="own"><td>${classHtml(r.class, r.url)}</td><td>${r.clsid ? guidHtml(r.clsid, e) : ''}</td><td><code>${esc(r.file)}</code></td><td>${esc(ANSWERS[r.kind] ?? r.kind)}</td><td>${esc(FOUND[r.found])}</td></tr>`).join('')}</tbody></table>`;
   }
   return h;
 }
@@ -295,6 +304,29 @@ export function guidPage(g, es) {
     title: clip(`{${g}} ${names.slice(0, 3).join(', ')}${names.length > 3 ? ', \u2026' : ''}`),
     description: clip(`Windows GUID {${g.toUpperCase()}}, shared by ${es.length} items: ${names.join(', ')}.`),
     path: `/g/${g}`,
+    main: h,
+  };
+}
+
+// A class, by where it is. Several, if the linker folded their vftables. Not for search engines: there are
+// about as many as of everything else, and their URLs change with every build.
+export function implementationPage(e) {
+  const names = [...new Set(e.classes.flatMap(c => c.names))];
+  const file = e.file.split('\\').pop();
+  const codes = ns => ns.map(n => `<code>${esc(n)}</code>`).join(' ');
+  let h = `<div class="kind">implementation</div><h1>${esc(e.name)}</h1>
+<table class="vt place"><tbody><tr><th>Component</th><td>${componentHtml(e.component)}</td></tr><tr><th>Version</th><td>${esc(e.version)}</td></tr>`
+    + `<tr><th>File</th><td>${esc(e.file)}</td></tr><tr><th>Main vtable</th><td>RVA ${hex(e.rva)}</td></tr></tbody></table>`;
+  if (names.length > 1) h += `<p class="note">${names.length} classes share this vtable: the linker folds identical ones, and an object wrapper\u2019s is also that of the class in it.</p>`;
+  for (const c of e.classes) {
+    // What it is called, unless the heading says so.
+    const also = e.classes.length > 1 ? codes(c.names) : codes(c.names.slice(1));
+    h += `<h3>Interfaces</h3>${also && `<p class="aliases">${e.classes.length > 1 ? 'Of' : 'Also:'} ${also}</p>`}`
+      + `${c.clsid ? `<p>Implements ${guidHtml(c.clsid, e)}</p>` : ''}<p class="src">Found in ${FOUND[c.found]}</p>${answersTable(c, e)}`;
+  }
+  return {
+    title: clip(`${e.name} (${file}+${hex(e.rva)})`),
+    noindex: true,
     main: h,
   };
 }
