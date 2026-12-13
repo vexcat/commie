@@ -5,7 +5,7 @@
 // Worker version, but not by host: nothing here may depend on the request's host. A deployment
 // (which is also how data changes) starts with an empty cache, so anything may stay in it for long.
 import { normGuid, reader, urlOf } from '../web/common.js';
-import { choicePage, guidPage, homePage, implementationPage, itemPage, missingPage, shell } from './render.js';
+import { choicePage, guidPage, homePage, implementationPage, missingPage, shell, winrtPage } from './render.js';
 
 const EDGE_SECONDS = 30 * 24 * 3600;
 
@@ -40,9 +40,9 @@ async function route(url, data) {
   }
   if ((m = path.match(/^\/winrt\/([^/]+)\/?$/))) {
     const es = await Promise.all((await data.byName(m[1])).map(data.entity));
-    // The type that has its page here, even if others (often its CLSID) share its name.
-    const own = es.find(e => !e.guid && path === `/winrt/${e.name}`);
-    if (own) return itemPage(own, es.filter(e => e !== own));
+    // The types that have their page here, even if others (often their CLSID) share the name.
+    const own = es.filter(e => !e.guid && path === `/winrt/${e.name}`);
+    if (own.length) return winrtPage(own, es.filter(e => !own.includes(e)));
     const exact = es.filter(e => e.name === m[1] || (e.aliases || []).includes(m[1]));
     const pick = exact.length ? exact : es;
     if (!pick.length) return missingPage(m[1]);

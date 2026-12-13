@@ -108,6 +108,9 @@ A batch that fails is split in half until every part compiles (`--no-batch` disa
 Headers that don't compile with the plain prelude are retried with others, in order: without
 `INITGUID` (GUID redefinitions); with common prerequisites (winsock2, ole2, richedit, ks/ksmedia, d3d9, lm, …);
 plus ATL (`atlbase.h`/`atlcom.h`); plus `cor.h`. Alternatives are probed syntax-only (`/Zs`).
+What only a few headers need (`mfreadwrite.h` wants `mfidl.h` first) is listed in `prerequisites.rs` and goes
+between the prelude and the header. 2,127 of 2,220 headers compile; those that don't are for kernel mode or C,
+helpers for implementing something, or lack files, and nearly all declare no interfaces.
 `status.json` records which prelude worked (tried first next run) and, for failures, a hash of the
 header and preludes: an unchanged failure only retries the plain prelude. Failures are listed in
 `status.json`; per-unit times and a phase breakdown in `timings.json`.
@@ -127,8 +130,9 @@ compilation (`base_guids`). `aw_macros` lists the names that headers `#define` t
 
 ### `winmd`
 
-`UnionMetadata/Windows.winmd`: interfaces and delegates (IID, slots, parameter names), runtime classes
-(default, static and factory interfaces).
+The SDK's `UnionMetadata/Windows.winmd` and the 200 `.winmd` files that Windows' components install (Windows App SDK,
+WinUI 2, `WindowsUdk`, the shell's apps): interfaces and delegates (IID, slots, parameter names), runtime classes
+(default, static and factory interfaces). File by file, because unrelated ones declare types of the same names.
 
 ### `typelibs`
 
@@ -240,6 +244,11 @@ references are links.
 | symbols near a GUID | interface names, by patterns that prove right elsewhere |
 | implementing classes | method names and C++ types, by vote; an upper bound on length |
 
+**Metadata** is taken from the SDK first, then from Windows' files. An interface is its IID, whose declaration doesn't
+change. Runtime classes have no GUID: two of one name are the same class if they have the same default interface, and then
+have what either version has; else they are unrelated (WinUI 2's and 3's `NavigationView`). Names in a file mean what
+the same file declares.
+
 **Registrations are kept verbatim**, on the object they are about: an object's keys, its ProgIDs',
 its AppID's executables', its WinRT server's. The 64- and 32-bit copies of the same keys are one row.
 
@@ -278,10 +287,10 @@ right. With build 26300 and SDK 10.0.28000:
 
 | | With a proxy | Implementations only |
 |---|---|---|
-| Length | 99.96% | 98.80% where likely exact; upper bounds are exact 83.26% of the time |
-| Base | 98.98% | 95.70% |
+| Length | 99.96% | 98.80% where likely exact; upper bounds are exact 83.16% of the time |
+| Base | 98.98% | 95.61% |
 | Method names | 99.97% | 99.83% |
-| C++ parameter types | 97.65% | 97.86% |
+| C++ parameter types | 97.65% | 97.85% |
 
 ## Site
 
@@ -310,7 +319,7 @@ Routes:
 * `/g/<guid>`: the canonical page for anything with a GUID. When several items share a GUID
   (e.g. a property-key format ID), all of them are shown. Other spellings (uppercase, braces) redirect to it.
 * `/winrt/<name>`: WinRT types without a GUID (runtime classes are identified by name). A WinRT
-  type that has a GUID redirects to `/g/`.
+  type that has a GUID redirects to `/g/`. Unrelated classes of one name are shown together.
 * `/impl/<component>/<version>/<path>/<rva>`: a class with a QueryInterface, by the component and file it is in
   and the RVA of its main vtable (where the object starts), in hex; with every IID it answers and the offsets. The
   path is the installed one, with slashes and without `%`: `systemroot/system32/combase.dll`. Classes that share a

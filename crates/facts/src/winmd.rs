@@ -1,6 +1,11 @@
-//! Extract WinRT interfaces, delegates and runtime classes from a .winmd (ECMA-335) file.
+//! Extract WinRT interfaces, delegates and runtime classes from .winmd (ECMA-335) files: the
+//! SDK's, and those that Windows' components install.
+//!
+//! Files are kept apart: unrelated ones declare types of the same names (WinUI 2 and 3).
 
 use anyhow::{Result, anyhow};
+use commie_assets::windows::current_files;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use windows_metadata::reader::{HasAttributes, Index, TypeCategory, TypeDef};
@@ -10,6 +15,18 @@ pub const FILE: &str = "winmd.json";
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct WinmdFacts {
+    /// The SDK's first, then Windows' in component order.
+    pub files: Vec<WinmdFile>,
+    /// (file, error)
+    pub errors: Vec<(String, String)>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+pub struct WinmdFile {
+    /// The component that installs it; none for the SDK's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comp: Option<String>,
+    pub path: String,
     pub interfaces: Vec<WInterface>,
     pub classes: Vec<WClass>,
 }
@@ -148,9 +165,9 @@ fn full(td: &TypeDef) -> String {
     format!("{}.{}", td.namespace(), td.name())
 }
 
-fn extract(path: &Path) -> Result<WinmdFacts> {
+fn extract(path: &Path) -> Result<WinmdFile> {
     let index = Index::read(path).ok_or_else(|| anyhow!("cannot read {}", path.display()))?;
-    let mut out = WinmdFacts { interfaces: vec![], classes: vec![] };
+    let mut out = WinmdFile::default();
     for td in index.types() {
         if td.namespace().is_empty() {
             continue;
@@ -245,8 +262,20 @@ fn extract(path: &Path) -> Result<WinmdFacts> {
     Ok(out)
 }
 
-pub fn run(input: &Path, out: &Path) -> Result<()> {
-    let w = extract(input)?;
-    eprintln!("{} interfaces/delegates, {} classes", w.interfaces.len(), w.classes.len());
-    commie_core::save(out, &w)
+/// `sdk`: the SDK's metadata, all in one file. `corpus`: the Windows build, if there is one.
+pub fn run(sdk: &Path, corpus: Option<&Path>, out: &Path) -> Result<()> {
+    let name = sdk.file_name().unwrap().to_string_lossy();
+    let mut doc = WinmdFacts { files: vec![WinmdFile { path: format!("UnionMetadata/{name}"), ..extract(sdk)? }], errors: vec![] };
+    let mut files = corpus.map(current_files).transpose()?.unwrap_or_default();
+    files.retain(|f| f.path.ends_with(".winmd") && f.file.exists());
+    let read: Vec<_> = files.par_iter().map(|f| extract(&f.file)).collect();
+    for (f, r) in files.into_iter().zip(read) {
+        match r {
+            Ok(w) => doc.files.push(WinmdFile { comp: Some(f.comp), path: f.path, ..w }),
+            Err(e) => doc.errors.push((f.path, format!("{e:#}"))),
+        }
+    }
+    let count = |n: fn(&WinmdFile) -> usize| doc.files.iter().map(n).sum::<usize>();
+    eprintln!("{} files: {} interfaces/delegates, {} classes; {} unreadable", doc.files.len(), count(|f| f.interfaces.len()), count(|f| f.classes.len()), doc.errors.len());
+    commie_core::save(out, &doc)
 }

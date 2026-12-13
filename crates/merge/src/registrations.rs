@@ -153,7 +153,8 @@ pub fn merge(facts: &RegistryFacts, build: &str, comps: &mut Components, items: 
     // Proxy/stub class -> the interfaces it serves.
     let mut serves: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let mut hints = Hints::default();
-    let runtime: HashMap<String, usize> = items.all.iter().enumerate().filter(|(_, e)| e.kind() == Kind::RuntimeClass).map(|(i, e)| (e.name.clone(), i)).collect();
+    // (Of classes sharing a name, the first: the SDK's, if it has one.)
+    let runtime: HashMap<String, usize> = items.all.iter().enumerate().rev().filter(|(_, e)| e.kind() == Kind::RuntimeClass).map(|(i, e)| (e.name.clone(), i)).collect();
     let mut counts: BTreeMap<&str, (u32, u32)> = BTreeMap::new();
     for (o, gs) in &groups {
         let first = |below: &str, name: &str| gs.iter().find_map(|g| g.data(below, name));

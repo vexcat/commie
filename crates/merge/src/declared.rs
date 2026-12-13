@@ -7,7 +7,7 @@ use crate::spelling::{clean, clean_type};
 use commie_core::guid::{IINSPECTABLE, IUNKNOWN};
 use commie_facts::guidsymbols::GuidSymbolFacts;
 use commie_facts::headers::{GuidSym, HeaderFacts, VType};
-use commie_facts::winmd::{WMethod, WinmdFacts};
+use commie_facts::winmd::{WClass, WMethod, WinmdFacts, WinmdFile};
 use std::collections::{HashMap, HashSet};
 
 /// Types by identity (`VType::key`) and, for bases recorded without an IID, by name.
@@ -114,8 +114,19 @@ pub fn headers(facts: &HeaderFacts, symbols: &GuidSymbolFacts, items: &mut Items
     // (dsound.h redeclares strmif.h's IReferenceClock without one).
     let by_name: HashMap<String, usize> =
         items.all.iter().enumerate().filter(|(_, e)| matches!(e.kind(), Kind::Interface | Kind::VClass)).map(|(i, e)| (e.name.clone(), i)).collect();
+    // `extern "C"` takes constants out of the namespace that the interface is in (prnasntp.h).
+    let mut inside: HashMap<&str, Vec<&String>> = HashMap::new();
+    for n in by_name.keys() {
+        if let Some((_, bare)) = n.rsplit_once("::").filter(|_| !n.contains('<')) {
+            inside.entry(bare).or_default().push(n);
+        }
+    }
     for g in facts.guids.iter().filter(|g| g.kind == "guid") {
         let Some(name) = g.name.strip_prefix("IID_").or_else(|| g.name.strip_prefix("DIID_")) else { continue };
+        let name = match inside.get(name) {
+            Some(n) if n.len() == 1 && !by_name.contains_key(name) => n[0].as_str(),
+            _ => name,
+        };
         let Some(&i) = by_name.get(name).filter(|&&i| items.all[i].guid.is_none()) else { continue };
         if items.with_guid(&g.guid).iter().any(|&j| items.all[j].name == name) {
             continue;
@@ -181,49 +192,96 @@ fn winrt_method(m: &WMethod) -> Method {
     }
 }
 
-pub fn metadata(facts: &WinmdFacts, sdk: &str, items: &mut Items) {
-    let source = format!("winmd:{sdk}");
-    for w in &facts.interfaces {
-        let name = definition(&w.name, &w.generic_params);
-        // The ABI header type with this IID (a delegate is `IFooHandler` there), else any
-        // interface. Not just the first with the IID: some interop interfaces reuse one
-        // (IRadialControllerIndependentInputSourceInterop / IRadialController2).
-        let same = |e: &Item| e.kind() == Kind::Interface;
-        let abi = |e: &Item| e.aliases.iter().any(|a| a.starts_with("ABI::"));
-        let found = w.iid.as_ref().filter(|_| w.generic_params.is_empty()).map(|g| items.with_guid(g)).unwrap_or(&[]);
-        let found = found.iter().find(|&&i| same(&items.all[i]) && abi(&items.all[i])).or_else(|| found.iter().find(|&&i| same(&items.all[i]))).copied();
-        let i = found.unwrap_or_else(|| {
-            let i = items.add(Kind::Interface, name.clone(), rank::DECLARED, w.iid.clone());
-            let base = if w.delegate { Ref::new("IUnknown", Some(IUNKNOWN.into())) } else { Ref::new("IInspectable", Some(IINSPECTABLE.into())) };
-            let first = if w.delegate { 3 } else { 6 };
-            items.all[i].interface = Some(Interface { bases: vec![base], slots: first + w.methods.len() as u32, ..Default::default() });
-            i
-        });
-        let e = &mut items.all[i];
-        if e.name != name {
-            let old = std::mem::replace(&mut e.name, name);
-            e.alias(&old);
+/// A class's default interface, or else the first that makes it, by IID where the file has it:
+/// classes of one name that don't share it are unrelated (WinUI 2's and 3's).
+fn class_identity(c: &WClass, file: &WinmdFile) -> Option<String> {
+    let first = c.default_interface.as_ref().or(c.statics.first()).or(c.factories.first())?;
+    let found = file.interfaces.binary_search_by(|w| w.name.as_str().cmp(first));
+    Some(found.ok().and_then(|i| file.interfaces[i].iid.clone()).unwrap_or_else(|| first.clone()))
+}
+
+fn add_missing(to: &mut Vec<String>, from: &[String]) {
+    for x in from {
+        if !to.contains(x) {
+            to.push(x.clone());
         }
-        e.alias(&w.name);
-        e.source(&source);
-        if let Some(f) = &mut e.interface {
-            f.methods = w.methods.iter().map(winrt_method).collect();
-        }
-        e.winrt = Some(WinRt { delegate: w.delegate, requires: w.requires.clone(), exclusive_to: w.exclusive_to.clone(), ..Default::default() });
     }
-    for c in &facts.classes {
-        let i = items.add(Kind::RuntimeClass, c.name.clone(), rank::DECLARED, None);
-        let e = &mut items.all[i];
-        e.source(&source);
-        e.winrt = Some(WinRt {
-            extends: c.extends.clone(),
-            default_interface: c.default_interface.clone(),
-            interfaces: c.interfaces.clone(),
-            statics: c.statics.clone(),
-            factories: c.factories.clone(),
-            activatable: c.activatable,
-            ..Default::default()
-        });
+}
+
+/// An IID's declaration never changes, so the first file to have it (the SDK's, if it does)
+/// describes an interface. Classes grow: they have what any version of them has.
+pub fn metadata(facts: &WinmdFacts, sdk: &str, items: &mut Items) {
+    let of_sdk = format!("winmd:{sdk}");
+    let mut interfaces: HashMap<(&Option<String>, &str), usize> = HashMap::new();
+    let mut classes: HashMap<(&str, Option<String>), usize> = HashMap::new();
+    for (n, file) in facts.files.iter().enumerate() {
+        let source = match &file.comp {
+            None => of_sdk.clone(),
+            Some(_) => format!("winmd:{}", file.path.rsplit('\\').next().unwrap_or(&file.path)),
+        };
+        // (Windows' copy of what the SDK declares says nothing new.)
+        let seen_in = |e: &mut Item| {
+            if !e.sources.contains(&of_sdk) {
+                e.source(&source);
+            }
+            e.metadata.push(n as u32);
+        };
+        for w in &file.interfaces {
+            if let Some(&i) = interfaces.get(&(&w.iid, w.name.as_str())) {
+                seen_in(&mut items.all[i]);
+                continue;
+            }
+            let name = definition(&w.name, &w.generic_params);
+            // The ABI header type with this IID (a delegate is `IFooHandler` there), else any
+            // interface. Not just the first with the IID: some interop interfaces reuse one
+            // (IRadialControllerIndependentInputSourceInterop / IRadialController2).
+            let same = |e: &Item| e.kind() == Kind::Interface;
+            let abi = |e: &Item| e.aliases.iter().any(|a| a.starts_with("ABI::"));
+            let found = w.iid.as_ref().filter(|_| w.generic_params.is_empty()).map(|g| items.with_guid(g)).unwrap_or(&[]);
+            let found = found.iter().find(|&&i| same(&items.all[i]) && abi(&items.all[i])).or_else(|| found.iter().find(|&&i| same(&items.all[i]))).copied();
+            let i = found.unwrap_or_else(|| {
+                let i = items.add(Kind::Interface, name.clone(), rank::DECLARED, w.iid.clone());
+                let base = if w.delegate { Ref::new("IUnknown", Some(IUNKNOWN.into())) } else { Ref::new("IInspectable", Some(IINSPECTABLE.into())) };
+                let first = if w.delegate { 3 } else { 6 };
+                items.all[i].interface = Some(Interface { bases: vec![base], slots: first + w.methods.len() as u32, ..Default::default() });
+                i
+            });
+            interfaces.insert((&w.iid, &w.name), i);
+            let e = &mut items.all[i];
+            seen_in(e);
+            // The same interface in another namespace (Windows.UI.Xaml's and Microsoft.UI.Xaml's ICommand).
+            if e.winrt.is_some() {
+                e.alias(&name);
+                continue;
+            }
+            if e.name != name {
+                let old = std::mem::replace(&mut e.name, name);
+                e.alias(&old);
+            }
+            e.alias(&w.name);
+            // What MIDL calls a delegate in C++, which binaries' symbols do too.
+            if let Some((ns, n)) = w.name.rsplit_once('.').filter(|_| w.delegate && w.generic_params.is_empty()) {
+                e.alias(&format!("{ns}.I{n}"));
+            }
+            if let Some(f) = &mut e.interface {
+                f.methods = w.methods.iter().map(winrt_method).collect();
+            }
+            e.winrt = Some(WinRt { delegate: w.delegate, requires: w.requires.clone(), exclusive_to: w.exclusive_to.clone(), ..Default::default() });
+        }
+        for c in &file.classes {
+            let i = *classes.entry((&c.name, class_identity(c, file))).or_insert_with(|| {
+                let i = items.add(Kind::RuntimeClass, c.name.clone(), rank::DECLARED, None);
+                items.all[i].winrt = Some(WinRt { extends: c.extends.clone(), default_interface: c.default_interface.clone(), ..Default::default() });
+                i
+            });
+            let e = &mut items.all[i];
+            seen_in(e);
+            let w = e.winrt.as_mut().unwrap();
+            add_missing(&mut w.interfaces, &c.interfaces);
+            add_missing(&mut w.statics, &c.statics);
+            add_missing(&mut w.factories, &c.factories);
+            w.activatable |= c.activatable;
+        }
     }
 }
 
@@ -248,6 +306,7 @@ pub fn unite(items: &mut Items, weight: impl Fn(&str, &str) -> u32) {
             let other = std::mem::take(&mut items.all[j]);
             let e = &mut items.all[same[0]];
             e.headers.extend(other.headers);
+            e.metadata.extend(other.metadata);
             for n in std::iter::once(&other.name).chain(&other.aliases) {
                 e.alias(n);
             }
@@ -314,6 +373,40 @@ mod tests {
         assert_eq!(iid_constant("CLSID_Foo"), None);
     }
 
+    /// Same name, other class: WinUI 2 and 3. Same class, newer: the union.
+    #[test]
+    fn metadata_files() {
+        use commie_facts::winmd::WInterface;
+        let iface = |name: &str, iid: &str| WInterface { name: name.into(), delegate: false, generic_params: vec![], iid: Some(iid.into()), requires: vec![], exclusive_to: None, methods: vec![] };
+        let class = |interfaces: &[&str]| WClass {
+            name: "M.Button".into(),
+            extends: None,
+            default_interface: Some(interfaces[0].into()),
+            interfaces: interfaces.iter().map(|s| s.to_string()).collect(),
+            statics: vec![],
+            factories: vec![],
+            activatable: false,
+        };
+        let file = |path: &str, interfaces, c| WinmdFile { comp: Some("c".into()), path: path.into(), interfaces, classes: vec![c] };
+        let facts = WinmdFacts {
+            files: vec![
+                file(r"three\m.winmd", vec![iface("M.IButton", "3")], class(&["M.IButton"])),
+                file(r"three.new\m.winmd", vec![iface("M.IButton", "3"), iface("M.IButton2", "32")], class(&["M.IButton", "M.IButton2"])),
+                file(r"two\m.winmd", vec![iface("M.IButton", "2")], class(&["M.IButton"])),
+            ],
+            errors: vec![],
+        };
+        let mut items = Items::default();
+        metadata(&facts, "1", &mut items);
+        crate::link::signatures(&mut items.all);
+        let classes: Vec<&Item> = items.all.iter().filter(|e| e.kind() == Kind::RuntimeClass).collect();
+        assert_eq!(classes.len(), 2);
+        assert_eq!(classes[0].winrt.as_ref().unwrap().interfaces, ["M.IButton", "M.IButton2"]);
+        let of = |e: &Item| items.all[e.links["M.IButton"] as usize].guid.clone().unwrap();
+        assert_eq!((of(classes[0]), of(classes[1])), ("3".into(), "2".into()));
+        assert_eq!(items.all.iter().filter(|e| e.kind() == Kind::Interface).count(), 3);
+    }
+
     /// An interface whose IID only binaries have gets it, unless they disagree.
     #[test]
     fn iids_from_binaries() {
@@ -345,5 +438,17 @@ mod tests {
         let guid = |n: &str| items.all.iter().find(|e| e.name == n).unwrap().guid.as_deref();
         assert_eq!(guid("ITextServices"), Some(text));
         assert_eq!(guid("IMessage"), None);
+
+        // Constants that `extern "C"` took out of the interface's namespace.
+        let iid = |name: &str, guid: &str| GuidSym { name: name.into(), guid: guid.into(), kind: "guid".into(), pid: None, seen_in: 1 };
+        let headers = HeaderFacts {
+            types: vec![ty("N::IOne"), ty("N::ITwo"), ty("N::IBoth"), ty("M::IBoth")],
+            guids: vec![iid("IID_IOne", "1"), iid("IID_ITwo", "1"), iid("IID_IBoth", "2")],
+            ..Default::default()
+        };
+        let mut items = Items::default();
+        super::headers(&headers, &GuidSymbolFacts::default(), &mut items);
+        let guids: Vec<_> = items.all.iter().map(|e| e.guid.as_deref()).collect();
+        assert_eq!(guids, [Some("1"), Some("1"), None, None]);
     }
 }

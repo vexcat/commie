@@ -4,6 +4,7 @@
 //! them: typedefs resolved (except HRESULT), no parameter names.
 mod compile;
 mod pdbread;
+mod prerequisites;
 
 pub use compile::{Cfg, run};
 use serde::{Deserialize, Serialize};

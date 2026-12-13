@@ -180,7 +180,11 @@ impl Cli {
             }
             Strategy::Winmd => {
                 let meta = v.join(format!("winmd/Windows Kits/10/UnionMetadata/{}.0/Windows.winmd", h.sdk_version));
-                return facts::winmd::run(&meta, &out(facts::winmd::FILE));
+                let corpus = self.corpus();
+                if !corpus.exists() {
+                    eprintln!("no Windows build; `commie assets windows` extracts one");
+                }
+                return facts::winmd::run(&meta, corpus.exists().then_some(corpus.as_path()), &out(facts::winmd::FILE));
             }
             Strategy::Typelibs => {
                 let mut inputs = vec![v.join("sysroot/sdk/lib/um/x86_64")];

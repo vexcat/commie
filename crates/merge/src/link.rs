@@ -1,7 +1,7 @@
 //! Which item each name in a signature or list means.
 //!
 //! A name can denote several items (unrelated interfaces sharing a name, each with its own
-//! IID): an IID that came with the name decides, else the referring item's header.
+//! IID): an IID that came with the name decides, else the referring item's header or metadata file.
 use crate::catalog::{Item, ItemId, Kind, Ref};
 use std::collections::{BTreeMap, HashMap};
 
@@ -102,8 +102,11 @@ impl<'a> Names<'a> {
     fn lookup(&self, name: &str, from: &Item) -> Option<ItemId> {
         let ids = self.ids.get(name)?;
         let header = from.headers.first().map(|h| &h.0);
-        let near = ids.iter().find(|&&i| header.is_some() && self.items[i as usize].headers.iter().any(|h| Some(&h.0) == header));
-        Some(*near.filter(|_| ids.len() > 1).unwrap_or(&ids[0]))
+        let near = |i: ItemId| {
+            let e = &self.items[i as usize];
+            header.is_some() && e.headers.iter().any(|h| Some(&h.0) == header) || e.metadata.iter().any(|f| from.metadata.contains(f))
+        };
+        Some(*ids.iter().find(|&&i| ids.len() > 1 && near(i)).unwrap_or(&ids[0]))
     }
 
     /// `Ns.IFoo<Ns.Bar>` is the instance, or else the generic definition `Ns.IFoo`N`.

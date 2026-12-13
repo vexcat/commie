@@ -9,6 +9,7 @@ use super::{GuidSym, HeaderExtract, HeaderFacts, UuidOf, VType};
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 use super::pdbread::{self, PdbContents};
+use super::prerequisites;
 use anyhow::{Context, Result, anyhow, bail};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -168,12 +169,16 @@ enum Mode {
 
 impl Ctx {
     fn pch_for(&self, hs: &[&Header], variant: usize) -> Option<&Pch> {
-        self.pch[variant].as_ref().filter(|p| !hs.iter().any(|h| p.closure.contains(&h.abs)))
+        // (A PCH is only good for the language version it was built with.)
+        self.pch[variant].as_ref().filter(|p| !hs.iter().any(|h| p.closure.contains(&h.abs) || prerequisites::cpp20(&h.rel)))
     }
 
     /// Full mode also writes the plugin's uuid list to `uuids`.
-    fn compile(&self, cpp: &Path, obj: &Path, uuids: &Path, pch: Option<&Pch>, mode: Mode) -> Result<(bool, String)> {
+    fn compile(&self, hs: &[&Header], cpp: &Path, obj: &Path, uuids: &Path, pch: Option<&Pch>, mode: Mode) -> Result<(bool, String)> {
         let mut c = self.clang();
+        if hs.iter().any(|h| prerequisites::cpp20(&h.rel)) {
+            c.arg("/std:c++20");
+        }
         if let Some(p) = pch {
             c.arg("/I").arg(&p.dir).arg(format!("/Yu{}", p.name)).arg(format!("/Fp{}", p.pch.display()));
         }
@@ -275,6 +280,7 @@ impl Ctx {
             None => self.preludes[variant].clone(),
         };
         for h in hs {
+            t += prerequisites::of(&h.rel);
             t += &format!("#include \"{}\"\n", h.abs.display());
         }
         t
@@ -305,7 +311,7 @@ fn compile_unit(ctx: &Ctx, hs: &[&Header], work: &Path, variants: &[usize], firs
         let pch = ctx.pch_for(hs, variant);
         let mode = if k == 0 { Mode::Full } else { Mode::Syntax };
         let t = std::time::Instant::now();
-        let (mut ok, mut log) = ctx.compile(&cpp, &obj, &uuids, pch, mode)?;
+        let (mut ok, mut log) = ctx.compile(hs, &cpp, &obj, &uuids, pch, mode)?;
         ctx.stats.add(
             match (mode, ok) {
                 (Mode::Full, true) => "compile ok",
@@ -316,7 +322,7 @@ fn compile_unit(ctx: &Ctx, hs: &[&Header], work: &Path, variants: &[usize], firs
             t.elapsed(),
         );
         if ok && mode == Mode::Syntax {
-            (ok, log) = ctx.stats.time("compile ok", || ctx.compile(&cpp, &obj, &uuids, pch, Mode::Full))?;
+            (ok, log) = ctx.stats.time("compile ok", || ctx.compile(hs, &cpp, &obj, &uuids, pch, Mode::Full))?;
         }
         if !ok {
             if variant == 0 {
@@ -520,6 +526,8 @@ pub fn run(cfg: &Cfg) -> Result<()> {
         .map(|h| {
             let mut d = Sha256::new();
             d.update(prelude_hash);
+            d.update(prerequisites::of(&h.rel));
+            d.update([prerequisites::cpp20(&h.rel) as u8]);
             d.update(fs::read(&h.abs).unwrap_or_default());
             (h.rel.clone(), hex::encode(d.finalize()))
         })

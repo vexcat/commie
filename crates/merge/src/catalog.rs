@@ -169,6 +169,9 @@ pub struct Item {
     pub links: BTreeMap<String, ItemId>,
     #[serde(skip)]
     pub(crate) name_rank: u8,
+    /// Metadata files declaring it: names in them mean what the same file declares.
+    #[serde(skip)]
+    pub(crate) metadata: Vec<u32>,
 }
 
 impl Item {

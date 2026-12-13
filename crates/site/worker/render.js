@@ -277,12 +277,27 @@ const clip = s => s.length <= 300 ? s : s.slice(0, 300).replace(/[\s,]+\S*$/, ''
 
 // namesakes: other items to point to, because they have the same name.
 export function itemPage(e, namesakes = []) {
-  const also = namesakes.map(n => `<a href="${esc(urlOf(n))}">${esc(n.kind)}${n.guid ? ` <code>{${esc(n.guid.toUpperCase())}}</code>` : ''}</a>`).join(', ');
   return {
     title: e.guid && !e.name.includes(e.guid) ? `${e.name} {${e.guid}}` : e.name,
     description: describe(e),
     path: urlOf(e),
-    main: `<div class="kind">${esc(e.kind)}</div><h1>${esc(e.name)}</h1>${e.guid ? guidLine(e.guid) : ''}${also && `<p>Same name: ${also}</p>`}${entityBody(e)}`,
+    main: `<div class="kind">${esc(e.kind)}</div><h1>${esc(e.name)}</h1>${e.guid ? guidLine(e.guid) : ''}${sameName(namesakes)}${entityBody(e)}`,
+  };
+}
+
+const sameName = es => es.length ? `<p>Same name: ${es.map(n => `<a href="${esc(urlOf(n))}">${esc(n.kind)}${n.guid ? ` <code>{${esc(n.guid.toUpperCase())}}</code>` : ''}</a>`).join(', ')}</p>` : '';
+
+// WinRT types without a GUID, by their name. Unrelated ones can share it (WinUI 2's and 3's
+// Microsoft.UI.Xaml.Controls.NavigationView): all are here.
+export function winrtPage(es, namesakes) {
+  if (es.length === 1) return itemPage(es[0], namesakes);
+  const name = es[0].name;
+  return {
+    title: name,
+    description: clip(`${es.length} different WinRT types called ${name}.`),
+    path: urlOf(es[0]),
+    main: `<div class="kind">${es.length} types share this name</div><h1>${esc(name)}</h1>${sameName(namesakes)}`
+      + es.map(e => `<section class="ent"><div class="kind">${esc(e.kind)}</div><h2>${esc(e.name)}</h2>${entityBody(e)}</section>`).join(''),
   };
 }
 
