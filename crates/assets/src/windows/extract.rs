@@ -5,7 +5,7 @@
 //! Output layout under `out`:
 //!   install.wim                 copied out of the ISO (reused when present)
 //!   manifests/<id>.manifest     component manifests, DCM-decoded to XML
-//!   components/<id>/<file>      component payload (filtered by extension)
+//!   components/<id>/<file>      component payload (filtered by extension), decompressed
 //!   packages/<name>.mum         package manifests (image servicing + FOD cabs)
 //!   index.json                  editions, and which editions / cabs carry
 //!                               each component and package
@@ -386,6 +386,7 @@ pub fn run_extract(cfg: &Cfg) -> Result<()> {
         idx.lof = lof.file_name().map(|n| n.to_string_lossy().into_owned());
     }
     decode_manifests(&t, cfg, &wim, eds[0].index)?;
+    super::decode_payload(&cfg.out, &t.lib)?;
     idx.editions = eds;
     let only_fod = idx.components.values().filter(|m| m.editions.is_empty()).count();
     eprintln!("{} components ({} only in FOD cabs), {} packages", idx.components.len(), only_fod, idx.packages.len());

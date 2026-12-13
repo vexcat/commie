@@ -66,14 +66,17 @@ enum Assets {
     /// Every component of a Windows ISO's editions, and of a Features on Demand ISO
     Windows {
         /// Windows installation ISO
-        #[arg(long)]
-        iso: PathBuf,
+        #[arg(long, required_unless_present = "decode_only")]
+        iso: Option<PathBuf>,
         /// Languages and Optional Features ISO
         #[arg(long)]
         lof: Option<PathBuf>,
         /// Keep every payload file, not just PE/typelib/winmd
         #[arg(long)]
         all_files: bool,
+        /// Only decompress the payload files of a build that is already extracted
+        #[arg(long, conflicts_with_all = ["iso", "lof", "all_files"])]
+        decode_only: bool,
     },
     /// Public symbols of the build's x64 binaries, from Microsoft's symbol server
     Symbols,
@@ -142,8 +145,9 @@ impl Cli {
                 sdk::fetch_winmd(&cache, &v.join("winmd"))?;
                 sdk::fetch_netfx(&cache, &v.join("netfx"))
             }
-            Assets::Windows { iso, lof, all_files } => windows::extract::run_extract(&windows::extract::Cfg {
-                iso: iso.clone(),
+            Assets::Windows { decode_only: true, .. } => windows::decode_payload(&self.corpus(), &v.join("tools/lib")),
+            Assets::Windows { iso, lof, all_files, .. } => windows::extract::run_extract(&windows::extract::Cfg {
+                iso: iso.clone().expect("required without --decode-only"),
                 lof: lof.clone(),
                 out: self.corpus(),
                 tools: v.join("tools"),

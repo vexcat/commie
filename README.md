@@ -69,10 +69,14 @@ delta against a dictionary in `wcp.dll` (resource type 0x266, id 1). `crates/ass
 mingw and decodes them in place under Wine (prefix `vendor/tools/wineprefix`). It uses
 `wcp.dll` and `UpdateCompression.dll` from the image's newest servicing stack.
 
+Payload files of optional features may be compressed too: `DCS\x01` and blocks of LZMS, which wimlib
+decompresses (`dcs.rs`). Each is replaced only if it then has the SHA-256 in its component's manifest.
+`--decode-only` does just that, for a build that is already extracted.
+
 ### `assets symbols`
 
 Fetches the PDB of every x64 binary of the build from Microsoft's symbol server, and keeps only its
-public symbols (`vendor/symbols/<pdb>/<GUID><age>/publics.gz`, under 300 MB for about 5,800 PDBs).
+public symbols (`vendor/symbols/<pdb>/<GUID><age>/publics.gz`, under 300 MB for about 6,200 PDBs).
 
 ## Facts
 
@@ -130,7 +134,7 @@ compilation (`base_guids`). `aw_macros` lists the names that headers `#define` t
 
 ### `winmd`
 
-The SDK's `UnionMetadata/Windows.winmd` and the 200 `.winmd` files that Windows' components install (Windows App SDK,
+The SDK's `UnionMetadata/Windows.winmd` and the 202 `.winmd` files that Windows' components install (Windows App SDK,
 WinUI 2, `WindowsUdk`, the shell's apps): interfaces and delegates (IID, slots, parameter names), runtime classes
 (default, static and factory interfaces). File by file, because unrelated ones declare types of the same names.
 
@@ -287,10 +291,10 @@ right. With build 26300 and SDK 10.0.28000:
 
 | | With a proxy | Implementations only |
 |---|---|---|
-| Length | 99.96% | 98.80% where likely exact; upper bounds are exact 83.16% of the time |
-| Base | 98.98% | 95.61% |
+| Length | 99.96% | 98.82% where likely exact; upper bounds are exact 83.17% of the time |
+| Base | 98.98% | 95.57% |
 | Method names | 99.97% | 99.83% |
-| C++ parameter types | 97.65% | 97.85% |
+| C++ parameter types | 97.65% | 97.82% |
 
 ## Site
 
