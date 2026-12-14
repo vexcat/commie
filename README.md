@@ -239,12 +239,16 @@ What the class factories of every DLL with a `DllGetClassObject` create, by runn
 * **Creation:** for each, `DllGetClassObject` runs again and then the factory's `CreateInstance`. Allocations
   work, and other DLLs' functions succeed. What isn't determined is tried both ways. The vftables in the object
   that comes back are the result, the likeliest first.
+* **Queries:** the first object's QueryInterface is then searched like any other, but with everything the object
+  holds in memory, so it is known whom it hands a query to. Constructors and functions called `CFoo_CreateInstance`
+  that ran on the way are kept too (`makers`): they name the class.
 * A DLL that has a factory for whatever it is asked (`any`) is found out with a made-up CLSID. Only CLSIDs it treats
   differently, or that are registered, are kept.
 
-Of the 5,524 CLSIDs that are registered for an x64 DLL and occur in it (without proxy/stubs), 5,056 give an object. The
-others mostly come from another DLL's function (`others`), or fail for lack of something at run time. .NET classes, EXE
-servers and DLLs without symbols aren't covered.
+Of the 5,974 registrations of a CLSID for an x64 DLL (without proxy/stubs), 5,129 give an object. Of the others, some come
+from another DLL's function (`others`), some aren't in the DLL at all, and the rest fail for lack of something at run
+time. DLLs without symbols work too, if their object map is there once they are loaded: `sapi.dll`'s is, `wmp.dll`'s isn't.
+.NET classes and EXE servers aren't covered.
 
 `commie activate --file <dll>` prints a DLL's factories, and with `--trace <clsid>` every call on the way to one object.
 
@@ -312,8 +316,16 @@ answers fits its vftables. COM maps don't list IUnknown; it is added where ATL f
 (executed QueryInterfaces of the same classes say so 5,918 times, and something else 6 times).
 
 **CLSIDs** belong to the class whose vftables are in what the class factory made (`activation.rs`), or that ATL's object map
-says; both know 916, and agree on 915. 5,864 coclasses have a class this way. The linker folds identical vftables, so 106 of
-them may as well be another class; pages say so. Coclasses that nothing else names are called after their class.
+says; both know 916, and agree on 915. The linker folds identical vftables, so a vftable may be named after another class,
+often a base: the constructors and creating functions that ran, the object's other vftables and its factory's say which class
+it is. A class that wouldn't answer what the object does is ruled out. 6,214 coclasses have a class this way. Coclasses that
+nothing else names are called after their class.
+
+An object whose class no other strategy found (C-style vtables, folded or missing symbols) becomes a class with what it
+answers. If no symbol names it, it is called after its vftable: `sapi.dll!0xe34f0`.
+
+For CLSIDs whose class was found otherwise, the object and the class, which are searched separately, answer the same
+interfaces in 96% of cases. Objects answer less where the class's answer depends on state that a new object doesn't have.
 
 **Undeclared interfaces** are reconstructed (`reconstruct.rs`):
 
@@ -332,8 +344,8 @@ right. With build 26300 and SDK 10.0.28000:
 
 | | With a proxy | Implementations only |
 |---|---|---|
-| Length | 99.96% | 98.82% where likely exact; upper bounds are exact 83.14% of the time |
-| Base | 98.99% | 95.51% |
+| Length | 99.96% | 98.81% where likely exact; upper bounds are exact 83.09% of the time |
+| Base | 99.01% | 95.56% |
 | Method names | 99.97% | 99.83% |
 | C++ parameter types | 97.89% | 97.98% |
 

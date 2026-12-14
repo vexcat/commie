@@ -98,7 +98,7 @@ pub fn pairings<'a>(files: &'a [File<'a>], len: &HashMap<String, usize>, named: 
                 if out.contains_key(&(g, v.rva)) {
                     continue;
                 }
-                let s = slots(vf, v, scope);
+                let s = slots(&vf.functions, &v.slots, scope);
                 let is = |k: usize, n: &str| s.get(k).copied().flatten().and_then(method_of).is_some_and(|m| m.0 == n);
                 if is(0, "QueryInterface") && is(1, "AddRef") && is(2, "Release") {
                     out.insert((g, v.rva), Pairing { slots: s, alone: false, with: vec![] });

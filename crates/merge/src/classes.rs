@@ -21,6 +21,8 @@ pub struct File<'a> {
 
 pub struct Class<'a> {
     pub name: String,
+    /// The name is only where its vftable is.
+    pub unnamed: bool,
     pub found: Found,
     /// The search of its QueryInterface may have missed interfaces.
     pub partial: bool,
@@ -97,14 +99,14 @@ fn pick<'a>(names: &'a [String], scope: &str) -> Option<&'a str> {
 /// unnamed vftable that follows) or a deleting destructor past slot 3 (a class's own virtual
 /// functions follow the interface's). A destructor at slot 3 is the interface's own: some
 /// interfaces are C++ abstract classes that declare one first.
-pub fn slots<'a>(file: &'a VftFile, v: &'a Vftable, scope: &str) -> Slots<'a> {
-    let names = |f: &u32| file.functions.get(f).map(Vec::as_slice).unwrap_or(&[]);
+pub fn slots<'a>(functions: &'a BTreeMap<u32, Vec<String>>, table: &'a [u32], scope: &str) -> Slots<'a> {
+    let names = |f: &u32| functions.get(f).map(Vec::as_slice).unwrap_or(&[]);
     // Only if every name says so: trivial functions get folded with anything.
     let all = |f: &u32, is: &dyn Fn(&str) -> bool| !names(f).is_empty() && names(f).iter().all(|n| is(n));
-    let end = (1..v.slots.len())
-        .find(|&k| all(&v.slots[k], &|n| method_of(n).is_some_and(|m| m.0 == "QueryInterface")) || k > 3 && all(&v.slots[k], &is_deleting_dtor))
-        .unwrap_or(v.slots.len());
-    let here = &v.slots[..end];
+    let end = (1..table.len())
+        .find(|&k| all(&table[k], &|n| method_of(n).is_some_and(|m| m.0 == "QueryInterface")) || k > 3 && all(&table[k], &is_deleting_dtor))
+        .unwrap_or(table.len());
+    let here = &table[..end];
     // A function in several slots was folded with others: its name fits at most one.
     let mut uses: HashMap<u32, u32> = HashMap::new();
     for a in here {
@@ -114,7 +116,7 @@ pub fn slots<'a>(file: &'a VftFile, v: &'a Vftable, scope: &str) -> Slots<'a> {
 }
 
 /// What a vftable symbol says it is for, as the catalog spells it.
-fn target(sym: &str) -> Option<String> {
+pub fn target(sym: &str) -> Option<String> {
     match msname::vftable(sym) {
         Some((_, bases)) => bases.last().map(spelling::pretty),
         None => vftable_target(sym).map(|t| if sym.contains("@ABI@@") { t.0 } else { t.0.replace('.', "::") }),
@@ -287,7 +289,7 @@ impl<'a> Atl<'a> {
                 .get(owner)
                 .into_iter()
                 .flatten()
-                .filter_map(|&(v, sym)| Some(Vft { rva: v.rva, sym, target: target(sym), offset: self.subobject(v, owner)?, slots: slots(self.vft?, v, scope) }))
+                .filter_map(|&(v, sym)| Some(Vft { rva: v.rva, sym, target: target(sym), offset: self.subobject(v, owner)?, slots: slots(&self.vft?.functions, &v.slots, scope) }))
                 .collect();
             v.sort_by(|a, b| a.target.cmp(&b.target));
             vftables.extend(v);
@@ -306,7 +308,7 @@ impl<'a> Atl<'a> {
         }
         let short = map.class.rsplit("::").next().unwrap_or(&map.class);
         let clsid = self.file.objects.get(short).map(String::as_str);
-        Some(Class { name: map.class.clone(), found: Found::ComMap, partial: false, clsid, entries, vftables })
+        Some(Class { name: map.class.clone(), unnamed: false, found: Found::ComMap, partial: false, clsid, entries, vftables })
     }
 }
 
@@ -384,13 +386,13 @@ fn queried<'a>(file: &'a QiFile, vft: Option<&'a VftFile>, mapped: &BTreeSet<&st
             .filter_map(|v| {
                 let table = *by_rva.get(&v.rva)?;
                 let sym = table.symbols.iter().find(|s| s.strip_prefix("??_7") == Some(&v.sym))?;
-                Some(Vft { rva: v.rva, sym, target: target(sym), offset: v.offset? as u64, slots: slots(vft?, table, &c.scope) })
+                Some(Vft { rva: v.rva, sym, target: target(sym), offset: v.offset? as u64, slots: slots(&vft?.functions, &table.slots, &c.scope) })
             })
             .collect();
         let found = if c.styles.len() == 1 && c.styles.contains("QISearch") { Found::QiSearch } else { Found::Code };
         // Nothing suggests the search missed an interface?
         let partial = !c.gaps.is_empty() || c.open > 0 || c.states_cut;
-        out.push(Class { name, found, partial, clsid: None, entries, vftables });
+        out.push(Class { name, unnamed: false, found, partial, clsid: None, entries, vftables });
     }
     out
 }

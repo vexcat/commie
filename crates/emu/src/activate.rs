@@ -44,6 +44,9 @@ pub enum Model {
     Fill,
     /// `NdrDllGetClassObject`: proxies' factories are not of interest. `CLASS_E_CLASSNOTAVAILABLE`.
     Proxies,
+    /// Gives an object of another DLL: `CoCreateInstance(clsid, outer, context, iid, ppv)`,
+    /// `CoCreateFreeThreadedMarshaler(outer, ppv)`. (The argument that says where.)
+    Gives(u8),
     /// atl.dll's `AtlModuleInit(module, map, instance)`
     AtlInit,
     /// atl.dll's `AtlModuleGetClassObject(module, clsid, iid, ppv)`
@@ -64,6 +67,8 @@ pub(super) struct Live {
     pub frames: Vec<Frame>,
     /// How deep models that run functions are in each other.
     pub nested: u32,
+    /// Constructors and `CFoo_CreateInstance`s that were called, and for which object.
+    pub makers: Vec<(u64, u64)>,
 }
 
 fn symbol_model(names: &[String]) -> Option<Model> {
@@ -89,6 +94,8 @@ pub(super) fn import_model(n: &str) -> Option<Model> {
     Some(match n {
         "malloc" | "_malloc_base" | "CoTaskMemAlloc" | "HeapAlloc" | "RtlAllocateHeap" | "LocalAlloc" | "GlobalAlloc" | "SHAlloc" | "VirtualAlloc" => Model::Alloc { zero: !n.contains("alloc") && n != "CoTaskMemAlloc" && n != "SHAlloc" },
         "NdrDllGetClassObject" => Model::Proxies,
+        "CoCreateInstance" => Model::Gives(5),
+        "CoCreateFreeThreadedMarshaler" => Model::Gives(2),
         "AtlModuleInit" => Model::AtlInit,
         "AtlModuleGetClassObject" => Model::AtlClassObject,
         "calloc" | "_calloc_base" => Model::Alloc { zero: true },
@@ -123,13 +130,14 @@ pub enum Made {
     Nothing(String),
 }
 
-#[derive(Clone, Debug)]
 pub struct Activation {
     pub clsid: [u8; 16],
     /// The factory's vftable.
     pub factory: Option<u64>,
     /// What came of it; the first is what happens if nothing is in the way.
     pub made: Vec<Made>,
+    /// The first of `made`, if it is an object.
+    pub instance: Option<Instance>,
     pub runs: usize,
 }
 
@@ -142,53 +150,55 @@ pub struct Activations {
     pub runs: usize,
 }
 
-/// Memory once the DLL is loaded.
-pub struct Loaded {
-    mem: FxHashMap<u64, ([u8; 8], [u8; 8])>,
+#[derive(Clone)]
+struct Memory {
+    cells: FxHashMap<u64, ([u8; 8], [u8; 8])>,
     origins: Vec<(u64, String)>,
     known: FxHashMap<u64, u64>,
+}
+
+/// Memory once the DLL is loaded.
+pub struct Loaded {
+    memory: Memory,
     pub trouble: Vec<String>,
 }
 
-impl<'i, 'a> Emu<'i, 'a> {
-    fn blank<'e>(&'e self, s: &'e mut Search, item: &Item) -> Run<'e, 'i, 'a> {
-        let mut iid = item.pin.v;
-        for i in 0..16 {
-            if item.pin.mask >> i & 1 == 0 && iid[i] == 0 {
-                iid[i] = FILL[i];
-            }
-        }
-        let mut r = Run {
-            e: self,
-            pin: Pin { mask: item.pin.mask, v: iid },
-            r: [Val::k(0); 16],
-            x: [XVal { v: [0; 16], s: [OPQ; 16] }; 16],
-            f: Flags::default(),
-            mem: FxHashMap::default(),
-            origins: Vec::new(),
-            known: FxHashMap::default(),
-            forced: item.forced.clone(),
-            taken: Vec::new(),
-            repeats: FxHashMap::default(),
-            funcs: vec![],
-            heads: Vec::new(),
-            s,
-            forwarded: None,
-            runtime: false,
-            helper: None,
-            live: Some(Live { frames: vec![], nested: 0 }),
-        };
-        for i in 0..16 {
-            r.r[i] = Val::t(0x7700 + i as u64, OPQ, 8);
-        }
-        r
+/// An object that `CreateInstance` gave, with everything in memory then.
+pub struct Instance {
+    memory: Memory,
+    /// Where its allocation starts (itself, if it is static).
+    start: u64,
+    /// The `IUnknown` returned.
+    pointer: u64,
+    /// The functions that made it, the first called first: constructors (of the object at this
+    /// offset) and those called `CFoo_CreateInstance`.
+    pub makers: Vec<(Option<i64>, u64)>,
+}
+
+impl Instance {
+    /// Whether it is (in) something that was there when the object was made.
+    pub(super) fn has(&self, a: u64) -> bool {
+        !(HEAP..IMPORT).contains(&a) || (a - HEAP) >> 20 <= self.memory.origins.len() as u64
     }
 
+    /// The address kept in the object at an offset.
+    pub fn field(&self, at: i64) -> Option<u64> {
+        let c = self.memory.cells.get(&self.start.wrapping_add_signed(at))?;
+        (c.1 == [0; 8]).then(|| u64::from_le_bytes(c.0))
+    }
+
+    /// How far its offsets go to both sides.
+    fn reach(&self) -> (u64, u64) {
+        if (HEAP..IMPORT).contains(&self.start) { (1, 0x100000) } else { (0x1000, 0x1000) }
+    }
+}
+
+impl<'i, 'a> Emu<'i, 'a> {
     /// Run what runs when the DLL is loaded.
     pub fn load(&self) -> Loaded {
         let mut s = Search::default();
         let mut trouble = Vec::new();
-        let mut r = self.blank(&mut s, &Item { pin: Pin { mask: 0, v: [0; 16] }, forced: vec![] });
+        let mut r = self.blank(&mut s, &Item { pin: Pin { mask: 0, v: [0; 16] }, forced: vec![] }, Some(Live::default()));
         let sym = |n: &str| self.pubs.by_rva.iter().find(|(_, v)| v.iter().any(|x| x == n)).map(|(rva, _)| self.img.base + *rva as u64);
         if let (Some(a), Some(z)) = (sym("__xc_a"), sym("__xc_z")) {
             r.initterm(a, z, &mut trouble);
@@ -211,7 +221,7 @@ impl<'i, 'a> Emu<'i, 'a> {
                 }
             }
         }
-        Loaded { mem: r.mem, origins: r.origins, known: r.known, trouble }
+        Loaded { memory: r.memory(), trouble }
     }
 
     /// Everything `DllGetClassObject` at `entry` has a factory for, and what those create.
@@ -225,8 +235,8 @@ impl<'i, 'a> Emu<'i, 'a> {
                 break;
             }
             out.runs += 1;
-            let mut r = self.blank(&mut s, &item);
-            r.adopt(loaded);
+            let mut r = self.blank(&mut s, &item, Some(Live::default()));
+            r.adopt(&loaded.memory);
             if let Stop::Gap(g) = r.call(entry, [IIDP, RIID, PPV, 0]) {
                 r.s.gaps.insert(g);
             }
@@ -254,27 +264,76 @@ impl<'i, 'a> Emu<'i, 'a> {
         let mut s = Search::default();
         let pin = Pin { mask: 0xffff, v: clsid };
         s.push(pin, &[], 1);
-        let mut out = Activation { clsid, factory: None, made: vec![], runs: 0 };
+        let mut out = Activation { clsid, factory: None, made: vec![], instance: None, runs: 0 };
         while let Some(item) = s.queue.pop_front().or_else(|| s.later.pop_front()) {
             if out.runs >= RUNS || s.steps > CLASS_BUDGET {
                 break;
             }
             out.runs += 1;
-            let mut r = self.blank(&mut s, &item);
-            r.adopt(loaded);
+            let mut r = self.blank(&mut s, &item, Some(Live::default()));
+            r.adopt(&loaded.memory);
             let (factory, made) = r.activate(entry);
             out.factory = out.factory.or(factory);
+            if let (true, Made::Object { at, .. }) = (out.instance.is_none() && !out.made.iter().any(|m| matches!(m, Made::Object { .. })), &made) {
+                out.instance = Some(r.instance(*at));
+            }
             if !out.made.contains(&made) {
                 out.made.push(made);
             }
         }
         out
     }
+
+    /// Everything a created object answers. Offsets are relative to its start.
+    pub fn answers(&self, o: &Instance) -> Report {
+        let entry = o.memory.cells.get(&o.pointer).and_then(|c| self.img.u64(u64::from_le_bytes(c.0))).filter(|&f| self.is_code(f));
+        entry.map(|f| self.search(f, &Subject::Created(o))).unwrap_or_default()
+    }
 }
 
 impl Run<'_, '_, '_> {
-    fn adopt(&mut self, l: &Loaded) {
-        self.mem.clone_from(&l.mem);
+    fn memory(&self) -> Memory {
+        Memory { cells: self.mem.clone(), origins: self.origins.clone(), known: self.known.clone() }
+    }
+
+    /// The object just returned, whose `IUnknown` is at `at`.
+    fn instance(&mut self, at: i64) -> Instance {
+        let pointer = self.load(PPV, 8).v;
+        let mut memory = self.memory();
+        // (The CLSID and locals are gone.)
+        memory.cells.retain(|a, _| !(IIDP..HEAP).contains(a));
+        let mut o = Instance { memory, start: pointer.wrapping_add_signed(-at), pointer, makers: vec![] };
+        self.this = (o.start, o.reach().0, o.reach().1);
+        let made = std::mem::take(&mut self.live.as_mut().unwrap().makers);
+        for (f, this) in made {
+            let ctor = self.e.names(f).iter().any(|n| n.starts_with("??0"));
+            let at = self.own(this).filter(|_| ctor);
+            if ctor == at.is_some() && !o.makers.contains(&(at, f)) {
+                o.makers.push((at, f));
+            }
+        }
+        o
+    }
+
+    /// Call an object's QueryInterface.
+    pub(super) fn query(&mut self, o: &Instance, f: u64, ppv: bool) -> Stop {
+        self.live = Some(Live::default());
+        self.adopt(&o.memory);
+        self.this = (o.start, o.reach().0, o.reach().1);
+        self.call(f, [o.pointer, IIDP, if ppv { PPV } else { 0 }, 0])
+    }
+
+    /// Remember who makes objects.
+    pub(super) fn note_maker(&mut self, f: u64) {
+        let names = self.e.names(f);
+        if names.iter().any(|n| n.starts_with("??0") || n.contains("CreateInstance")) {
+            let this = self.r[1].v;
+            self.live.as_mut().unwrap().makers.push((f, this));
+        }
+    }
+
+    fn adopt(&mut self, l: &Memory) {
+        self.mem.clone_from(&l.cells);
         self.origins.clone_from(&l.origins);
         self.known.clone_from(&l.known);
         for (k, g) in [ICLASSFACTORY, IUNKNOWN].iter().enumerate() {
@@ -362,6 +421,18 @@ impl Run<'_, '_, '_> {
         }
     }
 
+    /// What a modelled QueryInterface does with its answer. (Else the creator's `Release` would
+    /// destroy the object.)
+    pub(super) fn add_ref(&mut self, p: u64) {
+        if self.live.is_some() && p != 0 {
+            let table = self.load(p, 8).v;
+            let f = self.load(table.wrapping_add(8), 8).v;
+            if self.e.is_code(f) {
+                let _ = self.alone(f, [p, 0, 0, 0]);
+            }
+        }
+    }
+
     fn initterm(&mut self, a: u64, z: u64, trouble: &mut Vec<String>) {
         for p in (a..z.min(a + 0x10000)).step_by(8) {
             let f = self.load(p, 8).v;
@@ -435,6 +506,15 @@ impl Run<'_, '_, '_> {
                 1
             }
             Model::Proxies => 0x8004_0111,
+            Model::Gives(arg) => {
+                let to = if arg == 2 { self.r[2].v } else { self.load(self.r[4].v + 0x20, 8).v };
+                let v = self.made_up(0, &format!("{what}()"));
+                self.store(to, Val::t(v, OPQ, 8), 8);
+                self.clobber_regs();
+                // (It may fail too.)
+                self.r[0] = Val::t(0, OPQ, 8);
+                return Ok(None);
+            }
             Model::AtlInit => {
                 let (m, map, inst) = (self.r[1].v, self.r[2], self.r[8]);
                 self.store(m + 8, inst, 8);
@@ -585,7 +665,8 @@ mod tests {
     use super::*;
 
     /// A `DllGetClassObject` that knows one CLSID, and a static factory whose `CreateInstance`
-    /// allocates an object with two vftables and returns its second subobject.
+    /// allocates an object with two vftables and returns its second subobject. That has a
+    /// QueryInterface, which looks at the start of the IID.
     #[test]
     fn creates() {
         let base = 0x1_8000_0000u64;
@@ -624,6 +705,16 @@ mod tests {
             0xc3, // ret
         ];
         let mut code = code;
+        let query = code.len() as u64;
+        code.extend([
+            0x81, 0x3a, 0x78, 0x56, 0x34, 0x12, // cmp dword [rdx], 0x12345678
+            0x75, 0x06, // jne no
+            0x49, 0x89, 0x08, // mov [r8], rcx
+            0x31, 0xc0, // xor eax, eax
+            0xc3, // ret
+            0xb8, 0x02, 0x40, 0x00, 0x80, // no: mov eax, E_NOINTERFACE
+            0xc3, // ret
+        ]);
         let (factory, table, malloc, first, second) = (0x1010u32, 0x1018, 0x1040, 0x1048, 0x1050);
         for (at, target) in [(0x06, 0x1000u32), (0x13, 0x1008), (0x1c, factory), (0x39, malloc), (0x45, first), (0x4f, second)] {
             code[at..at + 4].copy_from_slice(&(target - at as u32 - 4).to_le_bytes());
@@ -633,7 +724,8 @@ mod tests {
         for f in [0u64, 0, 0, 0x2c, 0] {
             data.extend((base + f).to_le_bytes());
         }
-        data.extend([0; 24]);
+        data.extend([0; 16]);
+        data.extend((base + query).to_le_bytes());
         let mut img = Image::synthetic(base, &code, &data);
         img.iat.insert(base + malloc as u64, "malloc".into());
         let mut pubs = Publics::default();
@@ -645,5 +737,8 @@ mod tests {
         let c = &a.classes[0];
         assert_eq!((c.clsid, c.factory), (clsid, Some(base + table as u64)));
         assert_eq!(c.made[0], Made::Object { vftables: vec![(0, base + first as u64), (8, base + second as u64)], at: 8 });
+        let hits = emu.answers(c.instance.as_ref().unwrap()).hits;
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].mask, &hits[0].iid[..4], &hits[0].outcome), (0xf, &[0x78, 0x56, 0x34, 0x12][..], &Outcome::Offset(8)));
     }
 }

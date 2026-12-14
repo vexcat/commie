@@ -394,6 +394,8 @@ pub enum Found {
     ComMap,
     QiSearch,
     Code,
+    /// By asking an object that its class factory made.
+    Object,
 }
 
 /// How a class answers a query for one interface.

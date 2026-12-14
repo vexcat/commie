@@ -178,7 +178,7 @@ function renderProxies(e) {
 // Implementing classes: a coclass's, with everything they answer; an interface's, as a list.
 const ANSWERS = { simple: '', aggregate: 'aggregate', blind_aggregate: 'blind aggregate', tear_off: 'tear-off',
   cached_tear_off: 'cached tear-off', break: 'break', no_interface: 'no interface', func: 'function' };
-const FOUND = { com_map: 'ATL COM map', qi_search: 'QITAB', code: 'QueryInterface code' };
+const FOUND = { com_map: 'ATL COM map', qi_search: 'QITAB', code: 'QueryInterface code', object: 'the object its class factory creates' };
 const classHtml = (name, url) => url ? `<a href="${esc(url)}"><code>${esc(name)}</code></a>` : `<code>${esc(name)}</code>`;
 
 // What a class's QueryInterface answers.

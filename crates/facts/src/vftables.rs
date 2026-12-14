@@ -53,7 +53,7 @@ fn read_file(img: &Image, pubs: &Publics) -> (BTreeMap<u32, Vec<String>>, Vec<Vf
             continue;
         }
         let end = starts.range(rva + 1..).next().copied().unwrap_or(u32::MAX);
-        let slots: Vec<u32> = (0..4096).map(|k| rva + 8 * k).take_while(|a| *a < end).map_while(code_at).collect();
+        let slots = img.functions(rva, end);
         for f in &slots {
             if !pubs.names(*f).is_empty() {
                 functions.entry(*f).or_insert_with(|| pubs.names(*f).to_vec());

@@ -191,6 +191,11 @@ impl<'a> Image<'a> {
     pub fn inside(&self, v: u64) -> bool {
         v >= self.base && v < self.end
     }
+    /// The code addresses in a row at `rva`, as a vftable has them, up to `end`.
+    pub fn functions(&self, rva: u32, end: u32) -> Vec<u32> {
+        let code = |a: u32| self.u64(self.base + a as u64).filter(|&f| self.sec(f).is_some_and(|s| s.exec)).map(|f| (f - self.base) as u32);
+        (0..4096).map(|k| rva + 8 * k).take_while(|a| *a < end).map_while(code).collect()
+    }
     /// A non-null pointer into the image.
     pub fn ptr(&self, va: u64) -> Option<u64> {
         self.u64(va).filter(|&v| self.inside(v))

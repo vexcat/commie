@@ -302,9 +302,18 @@ struct Run<'e, 'i, 'a> {
     /// were when it started, the steps it took, and whether it saw anything opaque. It is
     /// not searched; if its course depended on something opaque, so does its result.
     helper: Option<(usize, u64, usize, bool)>,
+    /// Where the object starts, and how far its addresses reach to both sides.
+    this: (u64, u64, u64),
     /// Activating: allocations and statics work, and a helper that fails is left early
     /// instead of given up on.
     live: Option<activate::Live>,
+}
+
+/// The object whose QueryInterface is searched.
+enum Subject<'x> {
+    /// One with these vftables (offset, address), called through the one at an offset.
+    MadeUp(&'x [(i64, u64)], i64),
+    Created(&'x activate::Instance),
 }
 
 /// State shared by all runs of one search.
@@ -387,7 +396,8 @@ impl<'i, 'a> Emu<'i, 'a> {
         *self.hooks.borrow_mut().entry(va).or_insert_with(|| hook(self.names(va)))
     }
 
-    fn run<'e>(&'e self, s: &'e mut Search, item: &Item, entry: u64, vfts: &[(i64, u64)], this: i64, ppv: bool) -> (Run<'e, 'i, 'a>, Stop) {
+    /// A run with nothing in memory yet.
+    fn blank<'e>(&'e self, s: &'e mut Search, item: &Item, live: Option<activate::Live>) -> Run<'e, 'i, 'a> {
         let mut iid = item.pin.v;
         for i in 0..16 {
             if item.pin.mask >> i & 1 == 0 && iid[i] == 0 {
@@ -406,23 +416,39 @@ impl<'i, 'a> Emu<'i, 'a> {
             forced: item.forced.clone(),
             taken: Vec::new(),
             repeats: FxHashMap::default(),
-            funcs: vec![entry],
+            funcs: vec![],
             heads: Vec::new(),
             s,
             forwarded: None,
             runtime: false,
             helper: None,
-            live: None,
+            this: (THIS, REGION / 2, REGION / 2),
+            live,
         };
         for i in 0..16 {
             r.r[i] = Val::t(0x7700 + i as u64, OPQ, 8);
         }
-        for &(o, v) in vfts {
-            r.store(THIS.wrapping_add_signed(o), Val::k(v), 8);
-        }
+        r
+    }
+
+    fn run<'e>(&'e self, s: &'e mut Search, item: &Item, entry: u64, o: &Subject, ppv: bool) -> (Run<'e, 'i, 'a>, Stop) {
+        let mut r = self.blank(s, item, None);
+        let this = match *o {
+            Subject::MadeUp(vfts, this) => {
+                for &(o, v) in vfts {
+                    r.store(THIS.wrapping_add_signed(o), Val::k(v), 8);
+                }
+                THIS.wrapping_add_signed(this)
+            }
+            Subject::Created(i) => {
+                let stop = r.query(i, entry, ppv);
+                return (r, stop);
+            }
+        };
+        r.funcs.push(entry);
         r.r[4] = Val::k(STACK - 0x100);
         r.store(STACK - 0x100, Val::k(RET), 8);
-        r.r[1] = Val::k(THIS.wrapping_add_signed(this));
+        r.r[1] = Val::k(this);
         r.r[2] = Val::k(IIDP);
         r.r[8] = Val::k(if ppv { PPV } else { 0 });
         r.store(PPV, Val::k(0), 8);
@@ -434,7 +460,7 @@ impl<'i, 'a> Emu<'i, 'a> {
     pub fn heads(&self, entry: u64) -> Vec<(u64, i64)> {
         let mut s = Search::default();
         let item = Item { pin: Pin { mask: 0, v: [0; 16] }, forced: vec![] };
-        let (r, _) = self.run(&mut s, &item, entry, &[], 0, true);
+        let (r, _) = self.run(&mut s, &item, entry, &Subject::MadeUp(&[], 0), true);
         let mut v = vec![(entry, 0)];
         v.extend(r.heads);
         v
@@ -443,6 +469,10 @@ impl<'i, 'a> Emu<'i, 'a> {
     /// Everything `entry` answers for an object whose vftables are `vfts` (offset, address),
     /// called through the one at `this`. Offsets are relative to the object.
     pub fn explore(&self, entry: u64, vfts: &[(i64, u64)], this: i64) -> Report {
+        self.search(entry, &Subject::MadeUp(vfts, this))
+    }
+
+    fn search(&self, entry: u64, o: &Subject) -> Report {
         let mut s = Search::default();
         let mut rep = Report::default();
         s.push(Pin { mask: 0, v: [0; 16] }, &[], 1);
@@ -450,7 +480,7 @@ impl<'i, 'a> Emu<'i, 'a> {
         let mut res: BTreeMap<(u16, [u8; 16]), (BTreeMap<Outcome, u32>, u32)> = BTreeMap::new();
         // The null-argument checks, for coverage only.
         let blank = Item { pin: Pin { mask: 0, v: [0; 16] }, forced: vec![] };
-        self.run(&mut s, &blank, entry, vfts, this, false);
+        self.run(&mut s, &blank, entry, o, false);
         s.edges.retain(|_, e| e.2 == 0);
         s.gaps.clear();
         s.queue.truncate(1);
@@ -466,8 +496,8 @@ impl<'i, 'a> Emu<'i, 'a> {
                 break;
             }
             rep.runs += 1;
-            let (r, stop) = self.run(&mut s, &item, entry, vfts, this, true);
-            if let (Stop::Gap(_) | Stop::Died, Some((_, f, _, opaque))) = (&stop, r.helper) {
+            let (r, stop) = self.run(&mut s, &item, entry, o, true);
+            if let (Stop::Gap(_) | Stop::Died, Some((_, f, _, opaque)), None) = (&stop, r.helper, &r.live) {
                 // A helper failed, not the query: go on without it. (One that dies whatever
                 // the state ends the run for real.)
                 if matches!(stop, Stop::Gap(_)) || opaque {
@@ -511,8 +541,7 @@ impl<'i, 'a> Emu<'i, 'a> {
                 }
             } else if failed || p.v == 0 {
                 out.1 += 1;
-            } else if p.v.abs_diff(THIS) < REGION / 2 {
-                let off = p.v.wrapping_sub(THIS) as i64;
+            } else if let Some(off) = r.own(p.v) {
                 if key.0 == 0 && r.runtime {
                     rep.stored = Some(off);
                 } else if key.0 == 0 {
@@ -521,7 +550,10 @@ impl<'i, 'a> Emu<'i, 'a> {
                     *out.0.entry(Outcome::Offset(off)).or_default() += 1;
                 }
             } else {
-                let d = r.describe(p.v);
+                let mut d = r.describe(p.v);
+                if matches!(o, Subject::Created(i) if i.has(p.v)) {
+                    d = format!("held {d}");
+                }
                 if key.0 == 0 {
                     rep.any_other.insert(d);
                 } else {
@@ -704,6 +736,13 @@ impl Run<'_, '_, '_> {
         self.store_bytes(a, &v.v.to_le_bytes()[..n], &v.s[..n]);
     }
 
+    /// The offset of an address in the object.
+    fn own(&self, v: u64) -> Option<i64> {
+        let (start, before, after) = self.this;
+        let o = v.wrapping_sub(start) as i64;
+        (o > -(before as i64) && o < after as i64).then_some(o)
+    }
+
     /// Where a made-up pointer came from: `*(this+0x18)`, `*(*(this+8)+0)`, `CoCreate…()`.
     fn describe(&self, v: u64) -> String {
         self.describe_to(v, 4)
@@ -714,8 +753,8 @@ impl Run<'_, '_, '_> {
             return "…".into();
         }
         let at = |base: &str, o: i64| if o == 0 { base.to_string() } else { format!("{base}{}{:#x}", if o < 0 { '-' } else { '+' }, o.unsigned_abs()) };
-        if v.abs_diff(THIS) < REGION / 2 {
-            return at("this", v.wrapping_sub(THIS) as i64);
+        if let Some(o) = self.own(v) {
+            return at("this", o);
         }
         if self.e.img.inside(v) {
             return match self.e.names(v).first() {
@@ -1183,8 +1222,11 @@ impl Run<'_, '_, '_> {
     /// Enter `t`; `Ok(Some(pc))` to continue there, `Ok(None)` if it was done in place.
     fn enter(&mut self, t: Val) -> Result<Option<u64>, Stop> {
         let a = t.v;
-        if self.e.trace && self.live.is_some() {
-            self.trace_call(a);
+        if self.live.is_some() {
+            self.note_maker(a);
+            if self.e.trace {
+                self.trace_call(a);
+            }
         }
         let passes_iid = [1, 2, 8, 9].iter().any(|&r| self.r[r].v == IIDP || raw(self.r[r].s[0]));
         if self.e.img.inside(a) {
@@ -1197,8 +1239,8 @@ impl Run<'_, '_, '_> {
                 if passes_iid {
                     self.s.iid_funcs.insert(a);
                 }
-                if rcx.abs_diff(THIS) < REGION / 2 && self.heads.len() < 16 && self.e.names(a).iter().any(|n| n.contains("QueryInterface") || n.contains("query_interface") || n.contains("AsIID")) {
-                    self.heads.push((a, rcx.wrapping_sub(THIS) as i64));
+                if self.own(rcx).is_some() && self.heads.len() < 16 && self.e.names(a).iter().any(|n| n.contains("QueryInterface") || n.contains("query_interface") || n.contains("AsIID")) {
+                    self.heads.push((a, self.own(rcx).unwrap_or(0)));
                 }
                 return Ok(Some(a));
             }
@@ -1239,8 +1281,8 @@ impl Run<'_, '_, '_> {
             }
             Some((slot, obj)) if passes_iid => {
                 let o = self.describe(obj);
-                if obj.abs_diff(THIS) < REGION / 2 {
-                    self.s.unplaced.insert((obj.wrapping_sub(THIS) as i64, slot / 8));
+                if let Some(at) = self.own(obj) {
+                    self.s.unplaced.insert((at, slot / 8));
                 }
                 self.gap(format!("IID passed to virtual slot {} of {o}", slot / 8));
             }
@@ -1328,6 +1370,7 @@ impl Run<'_, '_, '_> {
                 }
                 let out = found.map(|o| this.wrapping_add_signed(sext(o, 4))).unwrap_or(0);
                 self.store(ppv, Val::k(out), 8);
+                self.add_ref(out);
                 self.clobber_regs();
                 self.r[0] = Val::t(if found.is_some() { 0 } else { 0x8000_4002 }, DER, 4);
             }
@@ -1377,6 +1420,7 @@ impl Run<'_, '_, '_> {
                     t += 24;
                 }
                 self.store(ppv, Val::k(out), 8);
+                self.add_ref(out);
                 self.clobber_regs();
                 self.r[0] = hr;
             }

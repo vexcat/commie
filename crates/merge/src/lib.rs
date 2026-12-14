@@ -403,8 +403,8 @@ fn merge(facts: &Facts, clock: &mut Clock) -> Catalog {
     clock.lap("registrations and proxies");
 
     // What its classes implement.
-    let files = classes::read(&facts.atl, &facts.queries, &facts.vftables);
-    let made = activation::links(&files, &facts.activation);
+    let mut files = classes::read(&facts.atl, &facts.queries, &facts.vftables);
+    let made = activation::links(&mut files, &facts.activation);
     clock.lap("classes");
     // Nameless coclasses, and what their class is called.
     let mut after_class: BTreeMap<usize, String> = BTreeMap::new();
@@ -420,7 +420,7 @@ fn merge(facts: &Facts, clock: &mut Clock) -> Catalog {
                 let i = items.find(g, |k| k == Kind::Coclass).unwrap_or_else(|| items.add(Kind::Coclass, placeholder("CLSID", g), rank::NONE, Some(g.into())));
                 let e = &mut items.all[i];
                 e.source(&source);
-                if made.unsure.contains(g) {
+                if made.unsure.contains(g) || c.unnamed {
                     continue;
                 }
                 let name = activation::plain_name(&c.name);
