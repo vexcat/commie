@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, HashMap};
 /// marshalers serve thousands of interfaces).
 const MAX_IMPLEMENTERS: usize = 300;
 const MAX_PROXY_FOR: usize = 500;
+/// Classes with the same vftable listed on an implementation.
+const MAX_FOLDED: usize = 50;
 
 /// Relations that items' pages show from the other end.
 struct Reverse<'a> {
@@ -198,39 +200,21 @@ impl<'p, 'a> Page<'p, 'a> {
         c.coclasses.iter().filter_map(|&i| self.by_guid(i)).collect()
     }
 
-    /// Classes whose vftables were folded and that answer the same are listed as one.
     fn implementation(mut self, page: usize, i: &'a Implementation<'a>) -> Value {
-        let mut classes: Vec<(Vec<&str>, Vec<&str>, Value)> = Vec::new();
-        for c in &i.classes {
-            let mut v = self.class(c);
-            v.as_object_mut().unwrap().remove("class");
-            let at = classes.iter().position(|(.., same)| *same == v).unwrap_or_else(|| {
-                classes.push((vec![], vec![], v));
-                classes.len() - 1
-            });
-            let (names, clsids, _) = &mut classes[at];
-            if !names.contains(&c.name.as_str()) {
-                names.push(&c.name);
-            }
-            clsids.extend(self.clsids(c));
-        }
-        let classes: Vec<Value> = classes
-            .into_iter()
-            .map(|(names, clsids, mut v)| {
-                v["names"] = json!(names);
-                if !clsids.is_empty() {
-                    v["clsids"] = json!(clsids);
-                }
-                v
-            })
-            .collect();
-        let c = i.classes[0];
+        let c = i.class;
+        let mut v = self.class(c);
+        let o = v.as_object_mut().unwrap();
+        let name = o.remove("class");
+        let folded: Vec<Value> = i.folded.iter().take(MAX_FOLDED).map(|&n| json!([self.pages.catalog.classes[n].name, self.pages.implementations.url(n)])).collect();
         let version = &self.pages.catalog.components[c.component as usize].version;
-        json!({
-            "id": page, "kind": "implementation", "name": c.name, "url": i.url,
-            "component": self.component(c.component), "version": version, "file": c.file, "rva": i.rva,
-            "classes": classes, "gnames": self.gnames,
-        })
+        let clsids = self.clsids(c);
+        let rest = json!({
+            "id": page, "kind": "implementation", "name": name, "url": i.url,
+            "component": self.component(c.component), "version": version, "file": c.file, "rva": c.vftable,
+            "clsids": clsids, "folded": folded, "folded_count": i.folded.len(), "gnames": self.gnames,
+        });
+        o.extend(rest.as_object().unwrap().clone());
+        v
     }
 
     fn record(mut self, page: usize, id: ItemId) -> Map<String, Value> {
@@ -292,13 +276,6 @@ impl<'p, 'a> Page<'p, 'a> {
             v["file"] = json!(c.file);
             v["component"] = self.component(c.component);
             v["url"] = json!(self.pages.implementations.url(n));
-            // It may just as well be one of these.
-            let mut twins: Vec<&str> = self.pages.implementations.at(n).map(|i| i.classes.iter().map(|k| k.name.as_str()).filter(|k| *k != c.name).collect()).unwrap_or_default();
-            twins.sort();
-            twins.dedup();
-            if !twins.is_empty() {
-                v["twins"] = json!(twins);
-            }
             v
         });
         put("classes", classes.collect());
@@ -332,7 +309,7 @@ pub fn records(pages: &Pages) -> Vec<Vec<u8>> {
     let page = || Page { pages, reverse: &reverse, links: BTreeMap::new(), gnames: BTreeMap::new() };
     let items = pages.items.par_iter().enumerate().map(|(p, &i)| serde_json::to_vec(&page().record(p, i)).unwrap());
     let first = pages.items.len();
-    let implementations = pages.implementations.all.par_iter().enumerate().map(|(n, i)| serde_json::to_vec(&page().implementation(first + n, i)).unwrap());
+    let implementations = pages.implementations.0.par_iter().enumerate().map(|(n, i)| serde_json::to_vec(&page().implementation(first + n, i)).unwrap());
     items.chain(implementations).collect()
 }
 

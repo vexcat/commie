@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 pub const CATALOG_CHUNK: usize = 4096;
 
-fn fnv1a(s: &str) -> u32 {
+pub fn fnv1a(s: &str) -> u32 {
     s.bytes().fold(0x811c9dc5, |h, b| (h ^ b as u32).wrapping_mul(0x01000193))
 }
 
@@ -69,10 +69,11 @@ pub fn write(pages: &Pages, w: &mut Writer) -> Result<usize> {
     w.json(guids.into_iter().map(|(k, m)| (format!("g/{k}"), json!(m))).collect())?;
     w.json(exact.into_iter().map(|(k, m)| (format!("n/{k:02x}"), json!(m))).collect())?;
 
-    let mut files: BTreeMap<u32, BTreeMap<&str, BTreeMap<String, usize>>> = BTreeMap::new();
-    for (n, i) in pages.implementations.all.iter().enumerate() {
+    let mut files: BTreeMap<u32, BTreeMap<&str, BTreeMap<&str, usize>>> = BTreeMap::new();
+    for (n, i) in pages.implementations.0.iter().enumerate() {
         let shard = files.entry(fnv1a(&i.file) & 0xff).or_default();
-        shard.entry(&i.file).or_default().insert(format!("{:x}", i.rva), pages.items.len() + n);
+        let other = shard.entry(&i.file).or_default().insert(&i.key, pages.items.len() + n);
+        anyhow::ensure!(other.is_none(), "two classes have the URL {}", i.url);
     }
     w.json(files.into_iter().map(|(k, m)| (format!("i/{k:02x}"), json!(m))).collect())?;
     Ok(names.len())

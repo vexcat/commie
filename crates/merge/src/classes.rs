@@ -1,7 +1,7 @@
 //! Implementing classes, put together from three strategies that each see a part:
 //! COM maps (exact, but only ATL's), executed QueryInterfaces (everything else, sometimes cut
 //! short), and vftables (which functions are behind each interface).
-use crate::catalog::Found;
+use crate::catalog::{ClassId, Found};
 use crate::spelling;
 use commie_core::msname;
 use commie_core::symbol::{is_deleting_dtor, method_of, name_only};
@@ -20,9 +20,8 @@ pub struct File<'a> {
 }
 
 pub struct Class<'a> {
+    pub id: ClassId,
     pub name: String,
-    /// The name is only where its vftable is.
-    pub unnamed: bool,
     pub found: Found,
     /// The search of its QueryInterface may have missed interfaces.
     pub partial: bool,
@@ -308,7 +307,7 @@ impl<'a> Atl<'a> {
         }
         let short = map.class.rsplit("::").next().unwrap_or(&map.class);
         let clsid = self.file.objects.get(short).map(String::as_str);
-        Some(Class { name: map.class.clone(), unnamed: false, found: Found::ComMap, partial: false, clsid, entries, vftables })
+        Some(Class { id: ClassId::Symbol(canonical(scope).into()), name: map.class.clone(), found: Found::ComMap, partial: false, clsid, entries, vftables })
     }
 }
 
@@ -320,16 +319,33 @@ fn fragment(c: &QiClass) -> bool {
     c.forwards.iter().any(|f| f == "this" || f.starts_with("this-")) || c.gaps.iter().any(|g| g.contains(" of this-"))
 }
 
-/// C++ name of a decorated scope; `heap_implements<T>` is T made concrete.
+/// The scope of the class itself, of framework classes that only make it an object: ATL's
+/// `CComObject<CFoo>`, C++/WinRT's `heap_implements<CFoo>` and `produce<CFoo, IBar>`.
+pub fn canonical(scope: &str) -> &str {
+    let inner = || {
+        if let Some(s) = scope.strip_prefix("?$produce@U").filter(|s| !s.starts_with("?$")) {
+            return Some(&s[..s.find("@@")? + 2]);
+        }
+        let s = match scope.strip_prefix("?$heap_implements@") {
+            Some(s) => s.strip_suffix("@impl@winrt@@")?,
+            None => {
+                let s = scope.strip_prefix("?$CCom")?.split_once("Object")?.1.split_once('@')?.1;
+                s.strip_suffix("@ATL@@").or_else(|| s.strip_suffix("@@"))?
+            }
+        };
+        s.strip_prefix(['V', 'U']).filter(|s| s.ends_with("@@"))
+    };
+    inner().unwrap_or(scope)
+}
+
+/// C++ name of a decorated scope.
 pub fn class_name(scope: &str) -> String {
-    let d = name_only(&format!("??_7{scope}6B@"))
+    name_only(&format!("??_7{scope}6B@"))
         .and_then(|n| n.rsplit_once("::`vftable'").map(|(c, _)| c.trim_start_matches("const ").to_string()))
         .unwrap_or_else(|| {
             let head = scope.split('@').next().unwrap_or(scope);
             head.strip_prefix("?$").map(|t| format!("{t}<…>")).unwrap_or_else(|| head.to_string())
-        });
-    let inner = d.strip_prefix("winrt::impl::heap_implements<").and_then(|x| x.strip_suffix('>'));
-    inner.map(|x| x.trim().trim_start_matches("struct ").trim_start_matches("class ").to_string()).unwrap_or(d)
+        })
 }
 
 /// Scopes of framework templates that classes derive from.
@@ -337,31 +353,27 @@ fn framework(scope: &str) -> bool {
     ["?$RuntimeClass@", "?$ActivationFactory@", "?$AgileActivationFactory@", "?$implements@", "?$produce", "?$root_implements@", "?$Implements@"].iter().any(|p| scope.starts_with(p))
 }
 
-/// Complete objects only, one per name, without the framework bases of classes that answer the
-/// same. `mapped`: scopes of the classes whose COM map was read.
+/// Complete objects only, one per class, without the framework bases of classes that answer the
+/// same. `mapped`: classes whose COM map was read.
 fn queried<'a>(file: &'a QiFile, vft: Option<&'a VftFile>, mapped: &BTreeSet<&str>) -> Vec<Class<'a>> {
     let by_rva: HashMap<u32, &Vftable> = vft.into_iter().flat_map(|f| &f.vftables).map(|v| (v.rva, v)).collect();
     let whole = |c: &&QiClass| !fragment(c) && c.entries.iter().any(|e| e.iid != commie_core::guid::IUNKNOWN && e.mask.is_none());
-    // ATL object wrappers of classes known by their COM map.
-    let not_mapped = |c: &&QiClass| {
-        c.scope.strip_prefix("?$").and_then(|s| s.split_once('@')).filter(|_| c.scope.ends_with("@ATL@@")).is_none_or(|(w, arg)| {
-            let inner = arg.strip_suffix("@ATL@@").and_then(|a| a.get(1..)).unwrap_or("");
-            !mapped.contains(inner) && !matches!(w, "CComContainedObject" | "CComAggObject" | "CComPolyObject")
-        })
-    };
+    // (The rest of what goes into ATL's aggregatable objects isn't the class's.)
+    let part = |c: &QiClass| c.scope.ends_with("@ATL@@") && ["?$CComContainedObject@", "?$CComAggObject@", "?$CComPolyObject@"].iter().any(|w| c.scope.starts_with(w));
+    let not_mapped = |c: &&QiClass| !mapped.contains(canonical(&c.scope)) && !part(c);
     let mut keep: Vec<&QiClass> = file.classes.iter().filter(whole).filter(not_mapped).collect();
     fn answers(c: &QiClass) -> BTreeSet<(&str, Option<i64>)> {
         c.entries.iter().map(|e| (e.iid.as_str(), e.offset)).collect()
     }
     let own: BTreeSet<_> = keep.iter().filter(|c| !framework(&c.scope)).map(|c| answers(c)).collect();
     keep.retain(|c| !framework(&c.scope) || !own.contains(&answers(c)));
-    // `heap_implements<T>` before T.
-    keep.sort_by_key(|c| (!c.scope.starts_with("?$heap_implements@"), &c.scope));
-    let mut done: BTreeSet<String> = BTreeSet::new();
+    // Objects (`CComObject<T>`) before T, which may be abstract.
+    keep.sort_by_key(|c| (canonical(&c.scope) == c.scope, &c.scope));
+    let mut done: BTreeSet<&str> = BTreeSet::new();
     let mut out = Vec::new();
     for c in keep {
-        let name = class_name(&c.scope);
-        if !done.insert(name.clone()) {
+        let scope = canonical(&c.scope);
+        if !done.insert(scope) {
             continue;
         }
         let mut entries: Vec<Entry> = c
@@ -392,7 +404,7 @@ fn queried<'a>(file: &'a QiFile, vft: Option<&'a VftFile>, mapped: &BTreeSet<&st
         let found = if c.styles.len() == 1 && c.styles.contains("QISearch") { Found::QiSearch } else { Found::Code };
         // Nothing suggests the search missed an interface?
         let partial = !c.gaps.is_empty() || c.open > 0 || c.states_cut;
-        out.push(Class { name, unnamed: false, found, partial, clsid: None, entries, vftables });
+        out.push(Class { id: ClassId::Symbol(scope.into()), name: class_name(scope), found, partial, clsid: None, entries, vftables });
     }
     out
 }
@@ -428,7 +440,7 @@ pub fn read<'a>(atl: &'a AtlFacts, qi: &'a QiFacts, vfts: &'a VftableFacts) -> V
                 }
                 let a = Atl { file, maps: file.maps.iter().map(|m| (m.class.as_str(), m)).collect(), vft, owned };
                 classes.extend(file.maps.iter().filter_map(|m| a.class(m)));
-                mapped.extend(file.maps.iter().map(|m| m.scope.as_str()));
+                mapped.extend(file.maps.iter().map(|m| canonical(&m.scope)));
             }
             if let Some(f) = qi {
                 classes.extend(queried(f, vft, &mapped));
@@ -447,6 +459,16 @@ mod tests {
         assert_eq!(adjustor("?QueryInterface@?$CComObject@VCMathInputControl@@@ATL@@WCA@EAAJAEBU_GUID@@PEAPEAX@Z"), Some(32));
         assert_eq!(adjustor("?QueryInterface@?$CComObject@VCMathInputControl@@@ATL@@UEAAJAEBU_GUID@@PEAPEAX@Z"), Some(0));
         assert_eq!(adjustor("?QueryInterface@CFoo@@W7EAAJAEBU_GUID@@PEAPEAX@Z"), Some(8));
+    }
+
+    #[test]
+    fn wrapped() {
+        assert_eq!(canonical("?$CComContainedObjectGlobal@VCActivityUnmarshal@@@ATL@@"), "CActivityUnmarshal@@");
+        assert_eq!(canonical("?$CComObjectGlobalSafe@VCCManager@@@@"), "CCManager@@");
+        assert_eq!(canonical("?$heap_implements@UFoo@implementation@Ns@winrt@@@impl@winrt@@"), "Foo@implementation@Ns@winrt@@");
+        assert_eq!(canonical("?$produce@UFoo@implementation@winrt@@UIBar@34@@impl@winrt@@"), "Foo@implementation@winrt@@");
+        assert_eq!(canonical("?$RuntimeClass@UIFoo@@@WRL@Microsoft@@"), "?$RuntimeClass@UIFoo@@@WRL@Microsoft@@");
+        assert_eq!(canonical("CFoo@Ns@@"), "CFoo@Ns@@");
     }
 
     #[test]

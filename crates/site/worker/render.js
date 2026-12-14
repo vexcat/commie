@@ -205,7 +205,7 @@ function renderClasses(e) {
   let h = '';
   for (const c of e.classes || []) {
     h += `<h3>Implementation</h3><p>${classHtml(c.class, c.url)} in <code>${esc(c.file)}</code> (${FOUND[c.found]}) &middot; ${componentHtml(c.component)}</p>`
-      + `${c.twins ? `<p class="note">The linker gave it the same vtable as ${c.twins.map(n => `<code>${esc(n)}</code>`).join(', ')}.</p>` : ''}${answersTable(c, e)}`;
+      + answersTable(c, e);
   }
   const ib = e.implementers;
   if (ib) {
@@ -330,24 +330,20 @@ export function guidPage(g, es) {
   };
 }
 
-// A class, by where it is. Several, if the linker folded their vftables. Not for search engines: there are
-// about as many as of everything else, and their URLs change with every build.
+// A class, by where it is. Not for search engines: there are about as many as of everything else, and
+// their URLs change with every build.
 export function implementationPage(e) {
-  const names = [...new Set(e.classes.flatMap(c => c.names))];
   const file = e.file.split('\\').pop();
-  const codes = ns => ns.map(n => `<code>${esc(n)}</code>`).join(' ');
   let h = `<div class="kind">implementation</div><h1>${esc(e.name)}</h1>
 <table class="vt place"><tbody><tr><th>Component</th><td>${componentHtml(e.component)}</td></tr><tr><th>Version</th><td>${esc(e.version)}</td></tr>`
-    + `<tr><th>File</th><td>${esc(e.file)}</td></tr><tr><th>Main vtable</th><td>RVA ${hex(e.rva)}</td></tr></tbody></table>`;
-  if (names.length > 1) h += `<p class="note">${names.length} classes share this vtable: the linker folds identical ones, and an object wrapper\u2019s is also that of the class in it.</p>`;
-  for (const c of e.classes) {
-    // What it is called, unless the heading says so.
-    const also = e.classes.length > 1 ? codes(c.names) : codes(c.names.slice(1));
-    h += `<h3>Interfaces</h3>${also && `<p class="aliases">${e.classes.length > 1 ? 'Of' : 'Also:'} ${also}</p>`}`
-      + `${c.clsids ? `<p>Implements ${guidList(c.clsids, e, 50)}</p>` : ''}<p class="src">Found in ${FOUND[c.found]}</p>${answersTable(c, e)}`;
+    + `<tr><th>File</th><td>${esc(e.file)}</td></tr><tr><th>Main vtable</th><td>${e.rva != null ? `RVA ${hex(e.rva)}` : '<span class="un">unknown</span>'}</td></tr></tbody></table>`;
+  if (e.folded.length) {
+    const more = e.folded_count > e.folded.length ? `, \u2026 (${e.folded_count})` : '';
+    h += `<p class="note">The linker folds identical vtables. ${e.folded_count === 1 ? 'Another class has' : 'Other classes have'} the same: ${e.folded.map(([n, url]) => classHtml(n, url)).join(', ')}${more}</p>`;
   }
+  h += `<h3>Interfaces</h3>${e.clsids.length ? `<p>Implements ${guidList(e.clsids, e, 50)}</p>` : ''}<p class="src">Found in ${FOUND[e.found]}</p>${answersTable(e, e)}`;
   return {
-    title: clip(`${e.name} (${file}+${hex(e.rva)})`),
+    title: clip(`${e.name} (${file})`),
     noindex: true,
     main: h,
   };

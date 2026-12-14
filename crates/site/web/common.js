@@ -64,10 +64,10 @@ export function reader(fetchFile) {
     return Object.entries(m).filter(([k]) => k.startsWith(g));
   }
 
-  // Id of the implementation with its main vftable at rva (hex) of a file (component/version/path).
-  async function byPlace(path, rva) {
+  // Id of an implementation: a class of a file (component/version/path), by the last part of its URL.
+  async function byPlace(path, key) {
     const m = await file(`i/${shard(path)}.json.gz`) || {};
-    return Object.hasOwn(m, path) && Object.hasOwn(m[path], rva) ? m[path][rva] : null;
+    return Object.hasOwn(m, path) && Object.hasOwn(m[path], key) ? m[path][key] : null;
   }
 
   return { file, required, meta, entity, byName, byGuid, byPlace };

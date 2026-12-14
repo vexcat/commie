@@ -11,7 +11,7 @@
 //!   e/<n>          item records, ids batch_starts[n]..
 //!   c/<n>          name catalog chunks: [[name, kind, url], ...]
 //!   g/<xx>         GUID -> [id, ...], xx = first 2 hex digits
-//!   i/<xx>         implementations' file (component/version/path) -> {vftable RVA: id}, xx = fnv1a & 0xff
+//!   i/<xx>         implementations' file (component/version/path) -> {class (name, CLSID or vftable RVA): id}, xx = fnv1a & 0xff
 //!   n/<xx>         lowercase exact name -> [id, ...], xx = fnv1a & 0xff
 //!   t/<hex>        trigram -> delta-encoded name ids, hex = the trigram's first two characters
 mod implementations;
@@ -72,8 +72,7 @@ pub fn run(catalog: &Path, out: &Path, url: Option<&str>) -> Result<()> {
     let items = (0..urls.len() as u32).filter(|&i| urls[i as usize].is_some()).collect();
     let pages = Pages { catalog: &catalog, items, urls, implementations: Implementations::new(&catalog) };
     eprintln!("{} pages of items; {} types without a GUID have none", pages.items.len(), catalog.items.len() - pages.items.len());
-    let (n, without) = (pages.implementations.all.len(), pages.implementations.of_class.iter().filter(|p| p.is_none()).count());
-    eprintln!("{n} pages of implementations; {without} classes without a known main vftable have none");
+    eprintln!("{} pages of implementations", pages.implementations.0.len());
 
     // Into a fresh directory, then swapped in: a failed build leaves the old site alone.
     let mut w = output::Writer::new(&out.join("data.new"))?;
@@ -83,7 +82,7 @@ pub fn run(catalog: &Path, out: &Path, url: Option<&str>) -> Result<()> {
     for (_, e, _) in pages.iter() {
         *counts.entry(e.kind().name()).or_default() += 1;
     }
-    counts.insert("implementation", pages.implementations.all.len());
+    counts.insert("implementation", pages.implementations.0.len());
     let meta = json!({
         "sdk": catalog.sdk,
         "windows": catalog.build,

@@ -368,14 +368,35 @@ pub struct Proxy {
     pub methods: u32,
 }
 
+/// What tells a class from the others in its file: the first of these that is known.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum ClassId {
+    /// Its scope in decorated names (`CFoo@Ns@@`), whichever symbol it comes from. An object
+    /// wrapper's is that of the class in it.
+    Symbol(String),
+    /// What its class factory creates it for.
+    Clsid(String),
+    /// RVA of its main vftable.
+    Vftable(u32),
+}
+
+impl ClassId {
+    pub fn new(scope: Option<&str>, clsid: Option<&str>, vftable: u32) -> ClassId {
+        let symbol = scope.map(|s| ClassId::Symbol(s.into()));
+        symbol.or_else(|| Some(ClassId::Clsid(clsid?.into()))).unwrap_or(ClassId::Vftable(vftable))
+    }
+}
+
 /// A class with a QueryInterface.
 #[derive(Serialize, Deserialize)]
 pub struct Class {
+    pub id: ClassId,
+    /// Not always unique: templates are shortened where names can't be undecorated.
     pub name: String,
     pub component: u32,
     pub file: String,
-    /// RVA of its main vftable, which tells it from the file's other classes. (Not always: the
-    /// linker folds identical vftables.) `None`: where its vftables belong isn't known.
+    /// RVA of its main vftable. (The linker folds identical ones: others may have it too.) `None`: where its vftables belong isn't known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vftable: Option<u32>,
     pub found: Found,

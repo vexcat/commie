@@ -3,8 +3,8 @@
 //! The linker folds identical vftables, so those may name another class, often a base. The
 //! constructors and `CFoo_CreateInstance` that ran say which it is, and what the object answers,
 //! which class it can't be. An object whose class isn't known otherwise makes one.
-use crate::catalog::Found;
-use crate::classes::{Class, Entry, File, Vft, class_name, slots, target};
+use crate::catalog::{ClassId, Found};
+use crate::classes::{Class, Entry, File, Vft, canonical, class_name, slots, target};
 use commie_core::guid::IUNKNOWN;
 use commie_facts::activation::{Activated, ActivationFacts, ActivationFile, Object, Query};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -40,20 +40,7 @@ fn fit(c: &Class, o: &Object) -> Option<(bool, bool, usize)> {
 /// The scope a vftable symbol is of; of ATL's objects that hold another class, that one.
 fn owner(symbol: &str) -> Option<&str> {
     let s = symbol.strip_prefix("??_7")?;
-    Some(held(&s[..s.rfind("@@6B")? + 2]))
-}
-
-fn held(scope: &str) -> &str {
-    // C++/WinRT's vftables are those of `produce<CFoo, IBar>`.
-    if let Some(s) = scope.strip_prefix("?$produce@U").filter(|s| !s.starts_with("?$")) {
-        return s.find("@@").map_or(scope, |i| &s[..i + 2]);
-    }
-    let inner = || {
-        let (_, s) = scope.strip_prefix("?$CCom")?.split_once("Object")?;
-        let s = s.split_once('@')?.1;
-        s.strip_suffix("@ATL@@").or_else(|| s.strip_suffix("@@"))?.strip_prefix(['V', 'U'])
-    };
-    inner().unwrap_or(scope)
+    Some(canonical(&s[..s.rfind("@@6B")? + 2]))
 }
 
 /// The scope a constructor is of.
@@ -61,7 +48,7 @@ fn constructed(symbol: &str) -> Option<&str> {
     let s = symbol.strip_prefix("??0")?;
     // `??0CFoo@@QEAA@...`: the scope ends where the function's kind begins.
     let end = s.match_indices("@@").map(|(i, _)| i + 2).find(|&i| s[i..].starts_with(['Q', 'I', 'A']) && s[i + 1..].starts_with("EAA"))?;
-    Some(held(&s[..end]))
+    Some(canonical(&s[..end]))
 }
 
 /// The class a creating function is named after: `CFoo_CreateInstance`, `CFoo::CreateInstance`.
@@ -71,7 +58,7 @@ fn creates(symbol: &str) -> Option<String> {
         return Some(format!("{c}@@"));
     }
     let s = s.strip_prefix("CreateInstance@")?;
-    Some(held(&s[..s.find("@@")? + 2]).to_string())
+    Some(canonical(&s[..s.find("@@")? + 2]).to_string())
 }
 
 /// The class in ATL's `CComCreator2<CComCreator<CComObject<CFoo>>, ...>::CreateInstance`.
@@ -124,15 +111,13 @@ fn identity(f: &ActivationFile, o: &Object, q: &Query, factory: Option<u32>) -> 
         // A base's vftable.
         (Some(t), Some(c)) if ctors[1..].iter().any(|v| v.contains(&t)) => Some((c, true)),
         (Some(t), _) => Some((t, true)),
-        (None, c) => Some((c?, false)),
+        (None, Some(c)) => Some((c, false)),
+        // A template's instance is a class too, if there is nothing better.
+        (None, None) => {
+            let names: Vec<String> = f.symbols.get(&o.vftables.iter().find(|v| v.0 == o.at)?.1)?.iter().filter_map(|s| owner(s)).map(String::from).collect();
+            one(&names).filter(|s| s.starts_with("?$") && !s.contains("ClassFactory")).map(|c| (c, true))
+        }
     }
-}
-
-/// What to call a coclass after its class: the class in ATL's `CComObject<class CFoo>`.
-pub fn plain_name(class: &str) -> &str {
-    let inner = class.strip_prefix("ATL::").unwrap_or(class);
-    let inner = inner.strip_prefix("CCom").and_then(|s| s.split_once("Object")?.1.split_once('<')?.1.strip_suffix('>'));
-    inner.map_or(class, |s| s.trim().trim_start_matches("class ").trim_start_matches("struct "))
 }
 
 /// Identical vftables are folded into one. Of the classes it may be, one that isn't a template's
@@ -194,7 +179,7 @@ fn supplement<'a>(c: &mut Class<'a>, o: &Object, q: &'a Query) -> bool {
     c.entries.len() > n
 }
 
-fn created<'a>(f: &'a ActivationFile, o: &Object, q: &'a Query, scope: Option<&str>) -> Option<Class<'a>> {
+fn created<'a>(f: &'a ActivationFile, o: &Object, q: &'a Query, scope: Option<&str>, clsid: &str) -> Option<Class<'a>> {
     let (entries, low) = entries(o, q);
     if !entries.iter().any(|e| e.iid != Some(IUNKNOWN)) {
         return None;
@@ -213,7 +198,7 @@ fn created<'a>(f: &'a ActivationFile, o: &Object, q: &'a Query, scope: Option<&s
     let main = vftables.iter().min_by_key(|v| v.offset)?.rva;
     let name = scope.map(class_name).unwrap_or_else(|| format!("{}!{main:#x}", f.path.rsplit('\\').next().unwrap_or(&f.path)));
     let partial = !q.gaps.is_empty() || q.open > 0 || q.states_cut;
-    Some(Class { name, unnamed: scope.is_none(), found: Found::Object, partial, clsid: None, entries, vftables })
+    Some(Class { id: ClassId::new(scope, Some(clsid), main), name, found: Found::Object, partial, clsid: None, entries, vftables })
 }
 
 /// Counts of what `links` did.
@@ -263,12 +248,11 @@ fn link<'a>(classes: &mut Vec<Class<'a>>, f: &'a ActivationFile, a: &'a Activate
     let o = &without_factory(a.objects.first()?, a.factory);
     let q = a.query.as_ref()?;
     let (scope, sure) = identity(f, o, q, a.factory).unzip();
-    let name = scope.as_deref().map(class_name);
-    let called = |c: &Class| !c.unnamed && name.as_deref() == Some(plain_name(&c.name));
+    let called = |c: &Class| matches!((&c.id, &scope), (ClassId::Symbol(c), Some(s)) if c == s);
     let fits: Vec<_> = classes.iter().enumerate().filter(|(_, c)| c.found != Found::Object).filter_map(|(k, c)| Some((fit(c, o)?, k))).collect();
     let best = fits.iter().map(|x| x.0).max();
     let same: Vec<usize> = fits.iter().filter(|x| Some(x.0) == best).map(|x| x.1).collect();
-    let possible: Vec<usize> = same.iter().copied().filter(|&k| !contradicts(&classes[k], q) && !(name.is_some() && inner_unknown(&classes[k].name))).collect();
+    let possible: Vec<usize> = same.iter().copied().filter(|&k| !contradicts(&classes[k], q) && !(scope.is_some() && inner_unknown(&classes[k].name))).collect();
     let in_map = classes.iter().position(|c| c.clsid == Some(&a.clsid));
     let (k, sure) = if let Some(&k) = same.iter().find(|&&k| called(&classes[k])) {
         n.by_vftables += 1;
@@ -280,12 +264,14 @@ fn link<'a>(classes: &mut Vec<Class<'a>>, f: &'a ActivationFile, a: &'a Activate
         n.contradicted += (!same.is_empty() && possible.is_empty()) as usize;
         if let Some(k) = pick(classes, &possible, &a.clsid) {
             n.by_vftables += 1;
-            let others = possible.iter().any(|&j| plain_name(&classes[j].name) != plain_name(&classes[k].name));
+            let others = possible.len() > 1;
             (k, !others || classes[k].clsid == Some(&a.clsid))
         } else {
-            let c = created(f, o, q, scope.as_deref())?;
+            let c = created(f, o, q, scope.as_deref(), &a.clsid)?;
             n.created += 1;
-            let k = classes.iter().position(|x| x.found == Found::Object && x.name == c.name).unwrap_or(classes.len());
+            // (One without a name may be created for several CLSIDs. Then it is known by the first.)
+            let again = |x: &Class| x.found == Found::Object && !matches!(x.id, ClassId::Symbol(_)) && x.name == c.name;
+            let k = classes.iter().position(again).unwrap_or(classes.len());
             if k == classes.len() {
                 classes.push(c);
             }
@@ -307,15 +293,11 @@ mod tests {
 
     fn class(name: &str, vftables: &[(u32, u64)]) -> Class<'static> {
         let vftables = vftables.iter().map(|&(rva, offset)| Vft { rva, sym: "", target: None, offset, slots: vec![] }).collect();
-        Class { name: name.into(), unnamed: false, found: Found::Code, partial: false, clsid: None, entries: vec![], vftables }
+        Class { id: ClassId::Symbol(format!("{name}@@")), name: name.into(), found: Found::Code, partial: false, clsid: None, entries: vec![], vftables }
     }
 
-    /// The whole object's class, not its member's; and a wrapped class by name.
     #[test]
-    fn plain_names() {
-        assert_eq!(plain_name("ATL::CComObject<class CFoo>"), "CFoo");
-        assert_eq!(plain_name("CComObjectGlobalSafe<class CCManager>"), "CCManager");
-        assert_eq!(plain_name("MSWB7::WordBreaker"), "MSWB7::WordBreaker");
+    fn scopes() {
         assert_eq!(owner("??_7?$CComContainedObjectGlobal@VCActivityUnmarshal@@@ATL@@6B@"), Some("CActivityUnmarshal@@"));
         assert_eq!(owner("??_7CFoo@Ns@@6BIBar@@@"), Some("CFoo@Ns@@"));
         assert_eq!(constructed("??0CDrivesCleanUpCommand@@QEAA@XZ"), Some("CDrivesCleanUpCommand@@"));
@@ -326,6 +308,7 @@ mod tests {
         assert_eq!(creates("?CreateInstance@XMLHttp@@SAJHHHPEAPEAV1@@Z").as_deref(), Some("XMLHttp@@"));
     }
 
+    /// The whole object's class, not its member's; and a wrapped class by name.
     #[test]
     fn finds_the_class() {
         let mut files = vec![File { comp: "c", path: "p", classes: vec![class("Member", &[(0x30, 0)]), class("CFoo", &[(0x10, 0), (0x20, 8)]), class("CBar", &[])], vftables: None }];

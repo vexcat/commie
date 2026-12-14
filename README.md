@@ -315,9 +315,15 @@ vftables. A class's interface pairs with the vftable at its offset, if everythin
 answers fits its vftables. COM maps don't list IUnknown; it is added where ATL finds it, at the first entry
 (executed QueryInterfaces of the same classes say so 5,918 times, and something else 6 times).
 
+**Classes** are told apart within their file (`ClassId` in `catalog.rs`) by the scope in their decorated name, whichever
+symbol shows it: a COM map, a vftable, a constructor, a creating function. Those that only make a class an object
+(`CComObject<CFoo>`, `heap_implements<CFoo>`) count as the class. Without symbols it is the CLSID that its class factory
+makes it for, and if there is none, the RVA of the main vftable. A vftable by itself doesn't tell, because the linker folds
+identical ones: one class in eight shares its.
+
 **CLSIDs** belong to the class whose vftables are in what the class factory made (`activation.rs`), or that ATL's object map
 says; both know 916, and agree on 915. The linker folds identical vftables, so a vftable may be named after another class,
-often a base: the constructors and creating functions that ran, the object's other vftables and its factory's say which class
+often a base. The constructors and creating functions that ran, the object's other vftables and its factory's say which class
 it is. A class that wouldn't answer what the object does is ruled out. 6,214 coclasses have a class this way. Coclasses that
 nothing else names are called after their class.
 
@@ -360,7 +366,7 @@ indexes. It decides nothing about the data. Everything under `out/site/data` is 
 | `e/<n>` | item records, then implementations' (~256 KiB uncompressed); record `id` is in batch *n* where `batch_starts[n] <= id` |
 | `c/<n>` | name catalog `[name, kind, url]`, ordered by (length, name); `catalog_chunk` rows per file |
 | `t/<hex>` | trigram → delta-encoded name ids; file = hex of the trigram's first two UTF-8 chars |
-| `i/<xx>` | implementations: `component/version/path` → { main vtable's RVA: record id }; `xx` = FNV-1a(key) & 0xff |
+| `i/<xx>` | implementations: `component/version/path` → { last part of the URL, in lowercase: record id }; `xx` = FNV-1a(key) & 0xff |
 | `g/<xx>` | GUID → record ids; `xx` = first two hex digits of the GUID string |
 | `n/<xx>` | lowercase exact name/alias → record ids (backs `/winrt/` and short queries); `xx` = FNV-1a(name) & 0xff |
 
@@ -377,12 +383,12 @@ Routes:
   (e.g. a property-key format ID), all of them are shown. Other spellings (uppercase, braces) redirect to it.
 * `/winrt/<name>`: WinRT types without a GUID (runtime classes are identified by name). A WinRT
   type that has a GUID redirects to `/g/`. Unrelated classes of one name are shown together.
-* `/impl/<component>/<version>/<path>/<rva>`: a class with a QueryInterface, by the component and file it is in
-  and the RVA of its main vtable (where the object starts), in hex; with every IID it answers and the offsets. The
-  path is the installed one, with slashes and without `%`: `systemroot/system32/combase.dll`. Classes that share a
-  vtable (the linker folds identical ones) share a page. Base classes whose vtables can't be placed (1%) have none. RVAs and
-  versions change with the build, so these URLs do too. Interfaces and coclasses link here; search doesn't
-  find them, and they are `noindex` and not in the sitemap.
+* `/impl/<component>/<version>/<path>/<class>`: a class with a QueryInterface, by the component and file it is in;
+  with every IID it answers and the offsets. The path is the installed one, with slashes and without `%`:
+  `systemroot/system32/combase.dll`. `<class>` is its name (cut, with a hash of its symbol, if it is long or not the
+  only one of that spelling), else the CLSID its class factory makes it for, else the RVA of its main vtable. Classes
+  whose vtables the linker folded link to each other. These URLs change with the build, and as classes are identified
+  better. Interfaces and coclasses link here; search doesn't find them, and they are `noindex` and not in the sitemap.
 * `/?q=`: search. Method hits link to `/g/<guid>#m-<Method>`.
 * Anything else is a 404. For an unknown GUID or name, the browser then searches for it.
 

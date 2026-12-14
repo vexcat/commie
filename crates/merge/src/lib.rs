@@ -341,7 +341,7 @@ fn implementations(files: &[classes::File], made: &activation::Links, comps: &mu
                     Answer { interface: id, kind: e.kind.into(), offset: e.offset, handler: e.handler.clone(), via: e.via.map(String::from), functions }
                 })
                 .collect();
-            out.push(Class { name: c.name.clone(), component: comps.get(f.comp), file: f.path.into(), vftable: c.main_vftable().map(|v| v.rva), found: c.found, coclasses, partial: c.partial, interfaces });
+            out.push(Class { id: c.id.clone(), name: c.name.clone(), component: comps.get(f.comp), file: f.path.into(), vftable: c.main_vftable().map(|v| v.rva), found: c.found, coclasses, partial: c.partial, interfaces });
         }
     }
     out
@@ -420,10 +420,10 @@ fn merge(facts: &Facts, clock: &mut Clock) -> Catalog {
                 let i = items.find(g, |k| k == Kind::Coclass).unwrap_or_else(|| items.add(Kind::Coclass, placeholder("CLSID", g), rank::NONE, Some(g.into())));
                 let e = &mut items.all[i];
                 e.source(&source);
-                if made.unsure.contains(g) || c.unnamed {
+                if made.unsure.contains(g) || !matches!(c.id, catalog::ClassId::Symbol(_)) {
                     continue;
                 }
-                let name = activation::plain_name(&c.name);
+                let name = c.name.as_str();
                 if e.name_rank == rank::NONE {
                     after_class.entry(i).or_insert_with(|| name.to_string());
                 } else {

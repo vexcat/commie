@@ -50,7 +50,7 @@ async function route(url, data) {
     // Spelled differently, or a type that has a GUID: that lives at its GUID URL.
     return redirect(urlOf(pick[0]));
   }
-  if ((m = path.match(/^\/impl\/(.+)\/(?:0x)?0*([0-9a-f]+)\/?$/i))) {
+  if ((m = path.match(/^\/impl\/(.+)\/([^/]+)\/?$/i))) {
     // Mirrors file_key() in ../src/implementations.rs.
     const id = await data.byPlace(m[1].toLowerCase().replace(/%/g, '').replace(/\\/g, '/'), m[2].toLowerCase());
     if (id === null) return missingPage();
