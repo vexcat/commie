@@ -58,6 +58,10 @@ fn creates(symbol: &str) -> Option<String> {
         return Some(format!("{c}@@"));
     }
     let s = s.strip_prefix("CreateInstance@")?;
+    // `CClassFactory<CFoo>::CreateInstance`
+    if let Some(c) = s.strip_prefix("?$").and_then(|s| s.split_once('@')).filter(|(f, _)| f.contains("ClassFactory")).and_then(|(_, c)| c.strip_prefix(['V', 'U'])) {
+        return Some(c[..c.find("@@")? + 2].to_string()).filter(|c| !c.starts_with("?$"));
+    }
     Some(canonical(&s[..s.find("@@")? + 2]).to_string())
 }
 
@@ -305,6 +309,7 @@ mod tests {
         let atl = "?CreateInstance@?$CComCreator2@V?$CComCreator@V?$CComObject@VCFoo@@@ATL@@@ATL@@V?$CComFailCreator@$0?HPPLPOPA@@2@@ATL@@SAJPEAXAEBU_GUID@@PEAPEAX@Z";
         assert_eq!(atl_creates(atl), Some("CFoo@@"));
         assert_eq!(creates("CFoo_CreateInstance").as_deref(), Some("CFoo@@"));
+        assert_eq!(creates("?CreateInstance@?$CClassFactory@VCFoo@@@@UEAAJPEAUIUnknown@@AEBU_GUID@@PEAPEAX@Z").as_deref(), Some("CFoo@@"));
         assert_eq!(creates("?CreateInstance@XMLHttp@@SAJHHHPEAPEAV1@@Z").as_deref(), Some("XMLHttp@@"));
     }
 

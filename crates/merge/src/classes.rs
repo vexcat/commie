@@ -39,7 +39,8 @@ pub struct Entry<'a> {
     pub kind: &'static str,
     pub offset: Option<u64>,
     pub handler: Option<String>,
-    /// Class whose chained map supplied this entry.
+    /// The base class it is from: one whose COM map is chained, or whose QueryInterface is
+    /// inherited (its scope).
     pub via: Option<&'a str>,
 }
 
@@ -353,15 +354,38 @@ fn framework(scope: &str) -> bool {
     ["?$RuntimeClass@", "?$ActivationFactory@", "?$AgileActivationFactory@", "?$implements@", "?$produce", "?$root_implements@", "?$Implements@"].iter().any(|p| scope.starts_with(p))
 }
 
+/// Classes whose QueryInterface others in other DLLs inherit, and where they are. (What they answer
+/// is fixed, and their own QueryInterface is the one of the subobject at offset 0.)
+const BASES: [(&str, &str); 8] = [
+    ("ElementProvider@DirectUI@@", "dui70.dll"),
+    ("HWNDElementProvider@DirectUI@@", "dui70.dll"),
+    ("XProvider@DirectUI@@", "dui70.dll"),
+    ("DuiAccessible@DirectUI@@", "dui70.dll"),
+    ("HWNDHostAccessible@DirectUI@@", "dui70.dll"),
+    ("CWbemObject@@", "fastprox.dll"),
+    ("CMetaData@@", "esscli.dll"),
+    ("CClassFactory@@", "msdatl3.dll"),
+];
+
+/// Those bases, by the symbol of their QueryInterface.
+fn bases(qi: &QiFacts) -> HashMap<String, &QiClass> {
+    let named = |f: &QiFile, dll: &str| f.path.rsplit('\\').next() == Some(dll);
+    let of = |&(scope, dll): &(&str, &str)| {
+        let c = qi.files.iter().filter(|f| named(f, dll)).find_map(|f| f.classes.iter().find(|c| c.scope == scope))?;
+        Some((format!("?QueryInterface@{scope}UEAAJAEBU_GUID@@PEAPEAX@Z"), c))
+    };
+    BASES.iter().filter_map(of).collect()
+}
+
 /// Complete objects only, one per class, without the framework bases of classes that answer the
 /// same. `mapped`: classes whose COM map was read.
-fn queried<'a>(file: &'a QiFile, vft: Option<&'a VftFile>, mapped: &BTreeSet<&str>) -> Vec<Class<'a>> {
+fn queried<'a>(file: &'a QiFile, vft: Option<&'a VftFile>, mapped: &BTreeSet<&str>, bases: &HashMap<String, &'a QiClass>) -> Vec<Class<'a>> {
     let by_rva: HashMap<u32, &Vftable> = vft.into_iter().flat_map(|f| &f.vftables).map(|v| (v.rva, v)).collect();
-    let whole = |c: &&QiClass| !fragment(c) && c.entries.iter().any(|e| e.iid != commie_core::guid::IUNKNOWN && e.mask.is_none());
+    let whole = |c: &&QiClass| !fragment(c) && (c.entries.iter().any(|e| e.iid != commie_core::guid::IUNKNOWN && e.mask.is_none()) || c.inherits.iter().any(|i| bases.contains_key(&i.0)));
     // (The rest of what goes into ATL's aggregatable objects isn't the class's.)
     let part = |c: &QiClass| c.scope.ends_with("@ATL@@") && ["?$CComContainedObject@", "?$CComAggObject@", "?$CComPolyObject@"].iter().any(|w| c.scope.starts_with(w));
     let not_mapped = |c: &&QiClass| !mapped.contains(canonical(&c.scope)) && !part(c);
-    let mut keep: Vec<&QiClass> = file.classes.iter().filter(whole).filter(not_mapped).collect();
+    let mut keep: Vec<&'a QiClass> = file.classes.iter().filter(whole).filter(not_mapped).collect();
     fn answers(c: &QiClass) -> BTreeSet<(&str, Option<i64>)> {
         c.entries.iter().map(|e| (e.iid.as_str(), e.offset)).collect()
     }
@@ -389,6 +413,14 @@ fn queried<'a>(file: &'a QiFile, vft: Option<&'a VftFile>, mapped: &BTreeSet<&st
                 Entry { iid: Some(&e.iid), kind, offset: e.offset.map(|o| o as u64), handler: None, via: None }
             })
             .collect();
+        for (base, at) in c.inherits.iter().filter_map(|(f, at)| Some((bases.get(f)?, at))) {
+            for e in base.entries.iter().filter(|e| e.mask.is_none()) {
+                if !entries.iter().any(|x| x.iid == Some(&e.iid)) {
+                    let offset = e.offset.and_then(|o| u64::try_from(o + at).ok());
+                    entries.push(Entry { iid: Some(&e.iid), kind: "simple", offset, handler: None, via: Some(&base.scope) });
+                }
+            }
+        }
         if let Some(o) = c.any {
             entries.push(Entry { iid: None, kind: "simple", offset: Some(o as u64), handler: None, via: None });
         }
@@ -423,6 +455,7 @@ pub fn read<'a>(atl: &'a AtlFacts, qi: &'a QiFacts, vfts: &'a VftableFacts) -> V
         files.entry((&f.path, &f.comp)).or_default().2 = Some(f);
     }
     let files: Vec<_> = files.into_iter().collect();
+    let bases = bases(qi);
     files
         .into_par_iter()
         .with_max_len(1)
@@ -443,7 +476,7 @@ pub fn read<'a>(atl: &'a AtlFacts, qi: &'a QiFacts, vfts: &'a VftableFacts) -> V
                 mapped.extend(file.maps.iter().map(|m| canonical(&m.scope)));
             }
             if let Some(f) = qi {
-                classes.extend(queried(f, vft, &mapped));
+                classes.extend(queried(f, vft, &mapped, &bases));
             }
             File { comp, path, classes, vftables: vft }
         })

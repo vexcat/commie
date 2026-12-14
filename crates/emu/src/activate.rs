@@ -42,6 +42,8 @@ pub enum Model {
     Copy,
     /// `memset(to, byte, n)`
     Fill,
+    /// The QueryInterface of msdatl3.dll's `CClassFactory`.
+    Factory,
     /// `NdrDllGetClassObject`: proxies' factories are not of interest. `CLASS_E_CLASSNOTAVAILABLE`.
     Proxies,
     /// Gives an object of another DLL: `CoCreateInstance(clsid, outer, context, iid, ppv)`,
@@ -90,7 +92,8 @@ fn symbol_model(names: &[String]) -> Option<Model> {
             "_Init_thread_header" => Some(Model::StaticBegin),
             "_Init_thread_footer" => Some(Model::StaticEnd),
             "atexit" | "_onexit" => Some(Model::Is(0)),
-            n => import_model(n),
+            // (Its own class may be called the same.)
+            n => import_model(n).filter(|m| *m != Model::Factory),
         }
     })
 }
@@ -111,6 +114,7 @@ pub(super) fn import_model(n: &str) -> Option<Model> {
         "GetMessageW" | "GetMessageA" => Model::Is(0),
         "malloc" | "_malloc_base" | "CoTaskMemAlloc" | "HeapAlloc" | "RtlAllocateHeap" | "LocalAlloc" | "GlobalAlloc" | "SHAlloc" | "VirtualAlloc" => Model::Alloc { zero: !n.contains("alloc") && n != "CoTaskMemAlloc" && n != "SHAlloc" },
         "NdrDllGetClassObject" => Model::Proxies,
+        "?QueryInterface@CClassFactory@@UEAAJAEBU_GUID@@PEAPEAX@Z" => Model::Factory,
         "CoCreateInstance" => Model::Gives(5),
         "CoCreateFreeThreadedMarshaler" => Model::Gives(2),
         "AtlModuleInit" => Model::AtlInit,
@@ -550,6 +554,21 @@ impl Run<'_, '_, '_> {
                 1
             }
             Model::Proxies => 0x8004_0111,
+            Model::Factory => {
+                let (this, riid, ppv) = (self.r[1], self.r[2].v, self.r[8].v);
+                let (want, mut hr) = (self.load_bytes(riid, 16), 0x8000_4002);
+                for g in [IUNKNOWN, ICLASSFACTORY] {
+                    self.compare_bytes(want, (g, [0; 16]), 16);
+                    if want.0 == g {
+                        self.store(ppv, this, 8);
+                        self.add_ref(this.v);
+                        hr = 0;
+                    }
+                }
+                self.clobber_regs();
+                self.r[0] = Val::t(hr, DER, 4);
+                return Ok(None);
+            }
             Model::Register => {
                 let (clsid, p) = (self.load_bytes(self.r[1].v, 16), self.r[2].v);
                 let table = self.load(p, 8).v;

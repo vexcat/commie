@@ -41,6 +41,10 @@ pub struct QiClass {
     /// Whom unrecognized IIDs go to.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub forwards: BTreeSet<String>,
+    /// Base classes' QueryInterfaces in other DLLs that it goes to, and the offset of the
+    /// subobject they get.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inherits: Vec<(String, i64)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub any: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -191,6 +195,7 @@ fn read_classes(e: &Emu, owners: &[(&str, BTreeSet<(&str, u32)>)], starts: &BTre
             entries: vec![],
             vftables: vfts.iter().map(|v| QiVft { sym: v.0.to_string(), rva: v.1, offset: None }).collect(),
             forwards: Default::default(),
+            inherits: vec![],
             any: None,
             stored: None,
             styles: Default::default(),
@@ -272,6 +277,11 @@ fn read_classes(e: &Emu, owners: &[(&str, BTreeSet<(&str, u32)>)], starts: &BTre
                 }
             }
             c.forwards.extend(r.forwards.iter().cloned());
+            for (f, o) in &r.inherits {
+                if let Some(s) = shift.filter(|_| !c.inherits.iter().any(|x| &x.0 == f)) {
+                    c.inherits.push((f.clone(), o + s));
+                }
+            }
             c.any = c.any.or(r.any);
             c.stored = c.stored.or(r.stored);
             c.add(&r);
@@ -326,7 +336,7 @@ fn read_classes(e: &Emu, owners: &[(&str, BTreeSet<(&str, u32)>)], starts: &BTre
         }
         // The object starts at its lowest vftable or interface.
         let low = c.vftables.iter().filter_map(|v| v.offset).chain(c.entries.iter().filter_map(|x| x.offset)).min().unwrap_or(0);
-        for o in c.vftables.iter_mut().filter_map(|v| v.offset.as_mut()).chain(c.entries.iter_mut().filter_map(|x| x.offset.as_mut())).chain(c.any.as_mut()).chain(c.stored.as_mut()) {
+        for o in c.vftables.iter_mut().filter_map(|v| v.offset.as_mut()).chain(c.entries.iter_mut().filter_map(|x| x.offset.as_mut())).chain(c.any.as_mut()).chain(c.stored.as_mut()).chain(c.inherits.iter_mut().map(|x| &mut x.1)) {
             *o -= low;
         }
         c.refused.retain(|g| !c.entries.iter().any(|x| &x.iid == g));

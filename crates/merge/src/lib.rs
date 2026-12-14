@@ -338,7 +338,7 @@ fn implementations(files: &[classes::File], made: &activation::Links, comps: &mu
                             v.slots.iter().take(n).skip(3).map(|s| s.and_then(classes::readable)).collect()
                         })
                         .unwrap_or_default();
-                    Answer { interface: id, kind: e.kind.into(), offset: e.offset, handler: e.handler.clone(), via: e.via.map(String::from), functions }
+                    Answer { interface: id, kind: e.kind.into(), offset: e.offset, handler: e.handler.clone(), via: e.via.map(|v| if v.ends_with("@@") { classes::class_name(v) } else { v.into() }), functions }
                 })
                 .collect();
             out.push(Class { id: c.id.clone(), name: c.name.clone(), component: comps.get(f.comp), file: f.path.into(), vftable: c.main_vftable().map(|v| v.rva), found: c.found, coclasses, partial: c.partial, interfaces });

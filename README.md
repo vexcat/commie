@@ -209,6 +209,11 @@ home-grown tables), by running it. `crates/emu` is the engine, `queryinterface.r
   `ctl::ComObject`) or another virtual function (`v_InternalQueryInterface`,
   `PrivateQueryInterface`).
 
+* **Inherited from another DLL:** WMI's `CUnk` and `CUnkInternal` (wbemcomn.dll) ask the class's own `GetInterface`,
+  which is modelled. Others answer a fixed list: DirectUI's providers and accessible objects (dui70.dll), `CWbemObject`
+  (fastprox.dll) and a few more. For those `inherits` says which, and on what subobject; merge adds the base's answers (`BASES` in
+  `classes.rs`).
+
 How complete the search was is recorded per class:
 
 * `gaps`: what could not be followed, such as an IID compared with one only known at run
@@ -249,12 +254,12 @@ and those that servers (EXEs, and the DLLs of services) give to `CoRegisterClass
 * A DLL that has a factory for whatever it is asked (`any`) is found out with a made-up CLSID. Only CLSIDs it treats
   differently, or that are registered, are kept.
 
-Of the 5,974 registrations of a CLSID for an x64 DLL (without proxy/stubs), 5,129 give an object. Of the others, some come
+Of the 5,974 registrations of a CLSID for an x64 DLL (without proxy/stubs), 5,166 give an object. Of the others, some come
 from another DLL's function (`others`), some aren't in the DLL at all, and the rest fail for lack of something at run
 time. DLLs without symbols work too, if their object map is there once they are loaded: `sapi.dll`'s is, `wmp.dll`'s isn't.
 .NET classes aren't covered.
 
-Servers register 388 CLSIDs, and 350 of them give an object. Of the 229 that have a `LocalServer32`, 177 give one in some
+Servers register 388 CLSIDs, and 352 of them give an object. Of the 229 that have a `LocalServer32`, 179 give one in some
 binary, and of the 243 that run in a service, 168. Among the rest are binaries without symbols (`searchindexer.exe`),
 classes whose registration wasn't found in any binary, and factories that fail for lack of something at run time.
 
@@ -332,7 +337,7 @@ identical ones: one class in eight shares its.
 **CLSIDs** belong to the class whose vftables are in what the class factory made (`activation.rs`), or that ATL's object map
 says; both know 967, and agree on 966. The linker folds identical vftables, so a vftable may be named after another class,
 often a base. The constructors and creating functions that ran, the object's other vftables and its factory's say which class
-it is. A class that wouldn't answer what the object does is ruled out. 6,507 coclasses have a class this way. Coclasses that
+it is. A class that wouldn't answer what the object does is ruled out. 6,539 coclasses have a class this way. Coclasses that
 nothing else names are called after their class.
 
 An object whose class no other strategy found (C-style vtables, folded or missing symbols) becomes a class with what it

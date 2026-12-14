@@ -173,6 +173,9 @@ pub struct Report {
     pub refused: Vec<[u8; 16]>,
     /// Whom unrecognized IIDs are forwarded to (`*(this+24)`), if anyone.
     pub forwards: BTreeSet<String>,
+    /// QueryInterfaces of base classes in other DLLs that it was handed to, and the offset of
+    /// the subobject they were called on.
+    pub inherits: BTreeSet<(String, i64)>,
     /// Succeeds with `this + n` whatever the IID.
     pub any: Option<i64>,
     /// Answers an IID that is a run-time value (an event sink's, kept in the object).
@@ -209,6 +212,9 @@ enum Hook {
     IsEqualGuid,
     QiSearch,
     AtlQi,
+    /// The QueryInterface of WMI's base classes (wbemcomn.dll's `CUnk`, `CUnkInternal`): it asks
+    /// the class's own virtual function at this offset, `void* GetInterface(REFIID)`.
+    GetInterface(u64),
     Opaque,
     Die,
     /// Only when activating (`activate.rs`).
@@ -254,6 +260,8 @@ fn import_hook(n: &str) -> Hook {
         "IsEqualGUID" => Hook::IsEqualGuid,
         "QISearch" => Hook::QiSearch,
         "AtlInternalQueryInterface" => Hook::AtlQi,
+        "?QueryInterface@CUnk@@UEAAJAEBU_GUID@@PEAPEAX@Z" => Hook::GetInterface(0x18),
+        "?QueryInterface@CUnkInternal@@UEAAJAEBU_GUID@@PEAPEAX@Z" | "?InternalQueryInterface@CUnkInternal@@QEAAJAEBU_GUID@@PEAPEAX@Z" => Hook::GetInterface(0x20),
         "RaiseException" | "RaiseFailFastException" | "TerminateProcess" | "ExitProcess" | "_CxxThrowException" | "__CxxFrameHandler3" | "terminate" | "abort" | "_o_terminate" | "_o_abort" | "_purecall" | "_o__purecall" => Hook::Die,
         _ => Hook::Opaque,
     }
@@ -333,6 +341,7 @@ struct Search {
     gaps: BTreeSet<String>,
     styles: BTreeSet<&'static str>,
     unplaced: BTreeSet<(i64, u64)>,
+    inherits: BTreeSet<(String, i64)>,
     /// What an unknown IID was compared with, in order.
     order: Vec<(u16, [u8; 16])>,
     /// An IID was not retried in every opaque state it was seen in.
@@ -594,6 +603,7 @@ impl<'i, 'a> Emu<'i, 'a> {
         rep.gaps = s.gaps;
         rep.styles = s.styles;
         rep.unplaced = s.unplaced;
+        rep.inherits = s.inherits;
         rep.states_cut = s.dropped;
         for (pc, (a, b, t)) in &s.edges {
             if !(*a && *b) && (*t == OPQ || *t == GLB) && s.edge_func.get(pc).is_some_and(|f| s.iid_funcs.contains(f)) {
@@ -1257,6 +1267,14 @@ impl Run<'_, '_, '_> {
             if let Hook::Live(m) = h {
                 return self.act(m, &name);
             }
+            if let (true, Some(at)) = (passes_iid && name.contains("QueryInterface"), self.own(self.r[1].v)) {
+                if self.heads.len() < 16 {
+                    self.heads.push((a, at));
+                }
+                if h == Hook::Opaque {
+                    self.s.inherits.insert((name.clone(), at));
+                }
+            }
             if h == Hook::Opaque && passes_iid && !takes_no_iid(&name) {
                 if name.contains("QueryInterface") {
                     // A base class's in another DLL.
@@ -1379,6 +1397,35 @@ impl Run<'_, '_, '_> {
                 self.add_ref(out);
                 self.clobber_regs();
                 self.r[0] = Val::t(if found.is_some() { 0 } else { 0x8000_4002 }, DER, 4);
+            }
+            Hook::GetInterface(slot) => {
+                let (this, riid, ppv) = (self.r[1], self.r[2], self.r[8].v);
+                let want = self.load_bytes(riid.v, 16);
+                let unk = ([0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0, 0, 0, 0, 0, 0, 0x46], [0; 16]);
+                self.compare_bytes(want, unk, 16);
+                let mut out = this;
+                if want.0 != unk.0 {
+                    let table = self.load(this.v, 8).v;
+                    let f = self.load(table.wrapping_add(slot), 8);
+                    let sp = self.r[4];
+                    self.r[4] = Val::k(sp.v.wrapping_sub(0x28));
+                    if let Some(f) = self.enter(f)? {
+                        self.push(Val::k(RET));
+                        self.funcs.push(f);
+                        match self.go(f) {
+                            Stop::Returned => {}
+                            s => return Err(s),
+                        }
+                    }
+                    self.r[4] = sp;
+                    out = self.r[0];
+                }
+                self.store(ppv, out, 8);
+                if what.contains("?QueryInterface@") {
+                    self.add_ref(out.v);
+                }
+                self.clobber_regs();
+                self.r[0] = Val::t(if out.v == 0 { 0x8000_4002 } else { 0 }, DER, 4);
             }
             Hook::AtlQi => {
                 self.style("AtlInternalQueryInterface");
@@ -2033,6 +2080,32 @@ impl Run<'_, '_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A class of WMI's: its QueryInterface is another DLL's, and asks the class's own
+    /// `GetInterface`, which knows one IID by its start.
+    #[test]
+    fn inherits() {
+        let mut code: Vec<u8> = vec![
+            0xff, 0x25, 0, 0, 0, 0, // jmp [CUnk::QueryInterface]
+            0x90, 0x90, // GetInterface (8):
+            0x81, 0x3a, 0x44, 0x33, 0x22, 0x11, // cmp dword [rdx], 0x11223344
+            0x75, 0x05, // jne no
+            0x48, 0x8d, 0x41, 0x10, // lea rax, [rcx+0x10]
+            0xc3, // ret
+            0x31, 0xc0, // no: xor eax, eax
+            0xc3, // ret
+        ];
+        code[2..6].copy_from_slice(&(0x1020u32 - 6).to_le_bytes());
+        let base = 0x1_8000_0000u64;
+        let data: Vec<u8> = [base, 0, 0, base + 8, 0].iter().flat_map(|f| f.to_le_bytes()).collect();
+        let mut img = Image::synthetic(base, &code, &data);
+        img.iat.insert(base + 0x1020, "?QueryInterface@CUnk@@UEAAJAEBU_GUID@@PEAPEAX@Z".into());
+        let pubs = Publics::default();
+        let r = Emu::new(&img, &pubs).explore(base, &[(0, base + 0x1000)], 0);
+        assert!(r.forwards.is_empty() && r.gaps.is_empty(), "{:?} {:?}", r.forwards, r.gaps);
+        let hits: Vec<_> = r.hits.iter().map(|h| (h.mask, h.iid[0], h.outcome.clone())).collect();
+        assert_eq!(hits, [(0xffff, 0, Outcome::Offset(0)), (0xf, 0x44, Outcome::Offset(16))]);
+    }
 
     /// A QueryInterface comparing one IID as an immediate and three pieces, and another as
     /// two quadwords subtracted and or'ed into one test, the second only if a field is set.
