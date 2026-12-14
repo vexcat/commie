@@ -278,12 +278,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "commie-emu"
+version = "0.2.0"
+dependencies = [
+ "commie-assets",
+ "iced-x86",
+ "rustc-hash",
+]
+
+[[package]]
 name = "commie-facts"
 version = "0.2.0"
 dependencies = [
  "anyhow",
  "commie-assets",
  "commie-core",
+ "commie-emu",
  "hex",
  "iced-x86",
  "object",
@@ -291,7 +301,6 @@ dependencies = [
  "rayon",
  "regex",
  "roxmltree",
- "rustc-hash",
  "serde",
  "serde_json",
  "sha2",

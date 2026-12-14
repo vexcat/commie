@@ -16,9 +16,11 @@
 //! | [`proxy`] | binaries' data | marshaled interfaces: method counts, NDR types |
 //! | [`atl`] | binaries' data | COM maps and CLSIDs |
 //! | [`queryinterface`] | binaries' code | what each class's QueryInterface answers |
+//! | [`activation`] | binaries' code, component manifests | what each DLL's class factories create |
 //! | [`vftables`] | binaries' data | the functions in each COM vftable |
 //! | [`guidsymbols`] | binaries' symbols | GUIDs with a name of their own |
 //! | [`references`] | binaries' code | GUIDs that template functions use |
+pub mod activation;
 pub mod atl;
 pub mod components;
 pub mod guidsymbols;

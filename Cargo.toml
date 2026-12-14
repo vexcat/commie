@@ -10,6 +10,7 @@ license = "WTFPL"
 [workspace.dependencies]
 commie-core = { path = "crates/core" }
 commie-assets = { path = "crates/assets" }
+commie-emu = { path = "crates/emu" }
 commie-facts = { path = "crates/facts" }
 commie-merge = { path = "crates/merge" }
 commie-site = { path = "crates/site" }

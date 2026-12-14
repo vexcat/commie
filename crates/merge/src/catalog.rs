@@ -379,9 +379,9 @@ pub struct Class {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vftable: Option<u32>,
     pub found: Found,
-    /// The coclass it implements.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub coclass: Option<ItemId>,
+    /// The coclasses it implements.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub coclasses: Vec<ItemId>,
     /// The search of its code may have missed interfaces.
     #[serde(default, skip_serializing_if = "is_false")]
     pub partial: bool,

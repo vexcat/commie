@@ -319,7 +319,7 @@ fn fragment(c: &QiClass) -> bool {
 }
 
 /// C++ name of a decorated scope; `heap_implements<T>` is T made concrete.
-fn class_name(scope: &str) -> String {
+pub fn class_name(scope: &str) -> String {
     let d = name_only(&format!("??_7{scope}6B@"))
         .and_then(|n| n.rsplit_once("::`vftable'").map(|(c, _)| c.trim_start_matches("const ").to_string()))
         .unwrap_or_else(|| {

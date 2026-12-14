@@ -42,6 +42,15 @@ enum Cmd {
         #[arg(long)]
         class: String,
     },
+    /// Print what the class factories of some DLLs create
+    Activate {
+        /// DLLs whose installed path ends with this
+        #[arg(long)]
+        file: String,
+        /// Also print every call and undetermined branch while creating this CLSID
+        #[arg(long)]
+        trace: Option<String>,
+    },
     /// Draw conclusions from the facts -> <out>/catalog.json
     Merge,
     /// Write the site from the catalog -> <out>/site/
@@ -101,6 +110,7 @@ enum Strategy {
     Proxies,
     Atl,
     Queryinterface,
+    Activation,
     Vftables,
     GuidSymbols,
     References,
@@ -222,6 +232,7 @@ impl Cli {
             Strategy::Proxies => facts::proxy::run(bins, &out(facts::proxy::FILE)),
             Strategy::Atl => facts::atl::run(bins, &out(facts::atl::FILE)),
             Strategy::Queryinterface => facts::queryinterface::run(bins, &out(facts::queryinterface::FILE)),
+            Strategy::Activation => facts::activation::run(bins, &self.corpus(), &out(facts::activation::FILE)),
             Strategy::Vftables => facts::vftables::run(bins, &out(facts::vftables::FILE)),
             Strategy::GuidSymbols => facts::guidsymbols::run(bins, &out(facts::guidsymbols::FILE)),
             Strategy::References => facts::references::run(bins, &out(facts::references::FILE)),
@@ -248,6 +259,11 @@ fn main() -> Result<()> {
             let mut bins = cli.binaries()?;
             bins.retain(file);
             facts::queryinterface::show(&bins, class)
+        }
+        Cmd::Activate { file, trace } => {
+            let mut bins = cli.binaries()?;
+            bins.retain(file);
+            facts::activation::show(&bins, &cli.corpus(), trace.as_deref())
         }
         Cmd::Merge => commie_merge::run(&cli.facts(), &cli.catalog()),
         Cmd::Site { url } => commie_site::run(&cli.catalog(), &cli.out.join("site"), url.as_deref()),

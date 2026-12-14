@@ -67,6 +67,8 @@ impl Ordinals {
 pub struct Image<'a> {
     pub base: u64,
     end: u64,
+    /// Where the loader starts it; 0 if it has no entry point.
+    pub entry: u64,
     pub secs: Vec<Sec<'a>>,
     /// Import thunk / IAT slot VA -> imported function name.
     pub iat: HashMap<u64, String>,
@@ -95,7 +97,7 @@ impl<'a> Image<'a> {
                 write: s.characteristics.get(LE).0 & 0x8000_0000 != 0,
             });
         }
-        let mut img = Image { base, end: base + size, secs, iat: HashMap::new(), exports: HashMap::new(), pubs };
+        let mut img = Image { base, end: base + size, entry: nt.optional_header().address_of_entry_point.get(LE) as u64, secs, iat: HashMap::new(), exports: HashMap::new(), pubs };
         if let Ok(Some(t)) = pe.import_table() {
             if let Ok(mut ds) = t.descriptors() {
                 while let Ok(Some(d)) = ds.next() {
@@ -155,7 +157,12 @@ impl<'a> Image<'a> {
     /// An image of one code section followed by read-only data (for tests).
     pub fn synthetic(base: u64, code: &'a [u8], data: &'a [u8]) -> Self {
         let sec = |va, data: &'a [u8], exec| Sec { va, vsize: 0x1000, data, exec, write: false };
-        Image { base, end: base + 0x2000, secs: vec![sec(base, code, true), sec(base + 0x1000, data, false)], iat: HashMap::new(), exports: HashMap::new(), pubs: None }
+        Image { base, end: base + 0x2000, entry: 0, secs: vec![sec(base, code, true), sec(base + 0x1000, data, false)], iat: HashMap::new(), exports: HashMap::new(), pubs: None }
+    }
+
+    /// Address of an exported function.
+    pub fn export(&self, name: &str) -> Option<u64> {
+        self.exports.iter().find(|e| e.1 == name).map(|e| *e.0)
     }
 
     pub fn sec(&self, va: u64) -> Option<&Sec<'a>> {

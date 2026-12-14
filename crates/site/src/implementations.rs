@@ -47,8 +47,13 @@ impl<'a> Implementations<'a> {
         Implementations { all, of_class }
     }
 
+    /// Where a class is, with those that are there too.
+    pub fn at(&self, class: usize) -> Option<&Implementation<'a>> {
+        self.of_class[class].map(|i| &self.all[i as usize])
+    }
+
     pub fn url(&self, class: usize) -> Option<&str> {
-        self.of_class[class].map(|i| self.all[i as usize].url.as_str())
+        self.at(class).map(|i| i.url.as_str())
     }
 }
 

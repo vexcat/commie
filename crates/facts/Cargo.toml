@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 commie-core.workspace = true
 commie-assets.workspace = true
+commie-emu.workspace = true
 anyhow.workspace = true
 hex.workspace = true
 object.workspace = true
@@ -19,5 +20,4 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info", "fast_fmt"] }
-rustc-hash = "2.1.4"
 windows-metadata = "0.102.0"

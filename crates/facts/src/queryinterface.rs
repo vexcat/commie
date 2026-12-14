@@ -7,14 +7,12 @@
 //! calls resolve), which gives the IIDs it answers and their offsets.
 //!
 //! How complete each search was is recorded with it.
-mod emu;
-
 use anyhow::Result;
 use commie_assets::Binaries;
 use commie_assets::image::Image;
 use commie_assets::symbols::Publics;
 use commie_core::guid;
-use emu::{Emu, Outcome, Report};
+use commie_emu::{Emu, Outcome, Report};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};

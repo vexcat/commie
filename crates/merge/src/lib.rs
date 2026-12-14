@@ -12,6 +12,7 @@
 //! | implementing classes | methods', by vote | upper bound | the implementation's C++ types |
 //!
 //! Facts are only read here, never changed; registrations go into the catalog verbatim.
+mod activation;
 pub mod catalog;
 mod classes;
 mod components;
@@ -34,8 +35,8 @@ use items::{Items, rank};
 use rayon::prelude::*;
 use reconstruct::{Known, Proxied};
 use serde::de::DeserializeOwned;
-use spelling::{clean, interface_like, unqualified};
-use std::collections::{HashMap, HashSet};
+use spelling::{clean, interface_like, placeholder, unqualified};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
 
@@ -48,6 +49,7 @@ struct Facts {
     proxies: facts::proxy::ProxyFacts,
     atl: facts::atl::AtlFacts,
     queries: facts::queryinterface::QiFacts,
+    activation: facts::activation::ActivationFacts,
     vftables: facts::vftables::VftableFacts,
     symbols: facts::guidsymbols::GuidSymbolFacts,
     references: facts::references::ReferenceFacts,
@@ -77,6 +79,7 @@ impl Facts {
                 components: read(dir, facts::components::FILE)?,
                 proxies: read(dir, facts::proxy::FILE)?,
                 atl: read(dir, facts::atl::FILE)?,
+                activation: read(dir, facts::activation::FILE)?,
                 symbols: read(dir, facts::guidsymbols::FILE)?,
                 headers: headers.join().unwrap()?,
                 registry: registry.join().unwrap()?,
@@ -304,18 +307,18 @@ fn shapes(items: &mut [Item], files: &[classes::File], proxies: &HashMap<&str, P
 }
 
 /// The class table, by item ids; names for classes with a CLSID nothing else knows.
-fn implementations(files: &[classes::File], comps: &mut Components, items: &[Item]) -> Vec<Class> {
+fn implementations(files: &[classes::File], made: &activation::Links, comps: &mut Components, items: &[Item]) -> Vec<Class> {
     let ids = interface_ids(items);
     let coclass: HashMap<&str, u32> = items.iter().enumerate().filter(|(_, e)| e.kind() == Kind::Coclass).filter_map(|(i, e)| Some((e.guid.as_deref()?, i as u32))).collect();
     // Names an interface may be spelled with in a vftable symbol.
     let mut out = Vec::new();
-    for f in files {
-        for c in &f.classes {
+    for (fi, f) in files.iter().enumerate() {
+        for (ci, c) in f.classes.iter().enumerate() {
             let at = |o: u64| -> Vec<&str> {
                 let here = c.entries.iter().filter_map(|e| e.own()).filter(|e| e.1 == o).filter_map(|e| ids.get(e.0));
                 here.flat_map(|&i| std::iter::once(&items[i as usize].name).chain(&items[i as usize].aliases)).map(String::as_str).collect()
             };
-            let coclass = c.clsid.and_then(|g| coclass.get(g)).copied();
+            let coclasses: Vec<u32> = made.clsids(fi, ci, c).into_iter().filter_map(|g| coclass.get(g)).copied().collect();
             // ATL answers IUnknown before it looks at the map, with the first entry's subobject.
             let unknown = c.entries.first().filter(|e| c.found == Found::ComMap && e.kind == "simple" && e.via.is_none());
             let unknown = unknown.filter(|_| c.entries.iter().all(|e| e.iid != Some(IUNKNOWN)));
@@ -326,8 +329,9 @@ fn implementations(files: &[classes::File], comps: &mut Components, items: &[Ite
                 .map(|e| {
                     let id = e.iid.and_then(|g| ids.get(g)).copied();
                     // IUnknown's slots are the wrapper's; the rest are the class's own.
-                    let functions = coclass
-                        .and(e.own())
+                    let functions = e
+                        .own()
+                        .filter(|_| !coclasses.is_empty())
                         .and_then(|(_, o)| c.vftable_at(o, &at(o)))
                         .map(|v| {
                             let n = id.and_then(|i| items[i as usize].interface.as_ref()).map_or(v.slots.len(), |f| f.slots as usize);
@@ -337,7 +341,7 @@ fn implementations(files: &[classes::File], comps: &mut Components, items: &[Ite
                     Answer { interface: id, kind: e.kind.into(), offset: e.offset, handler: e.handler.clone(), via: e.via.map(String::from), functions }
                 })
                 .collect();
-            out.push(Class { name: c.name.clone(), component: comps.get(f.comp), file: f.path.into(), vftable: c.main_vftable().map(|v| v.rva), found: c.found, coclass, partial: c.partial, interfaces });
+            out.push(Class { name: c.name.clone(), component: comps.get(f.comp), file: f.path.into(), vftable: c.main_vftable().map(|v| v.rva), found: c.found, coclasses, partial: c.partial, interfaces });
         }
     }
     out
@@ -400,20 +404,31 @@ fn merge(facts: &Facts, clock: &mut Clock) -> Catalog {
 
     // What its classes implement.
     let files = classes::read(&facts.atl, &facts.queries, &facts.vftables);
+    let made = activation::links(&files, &facts.activation);
     clock.lap("classes");
-    for f in &files {
+    // Nameless coclasses, and what their class is called.
+    let mut after_class: BTreeMap<usize, String> = BTreeMap::new();
+    for (fi, f) in files.iter().enumerate() {
         for e in f.classes.iter().flat_map(|c| &c.entries) {
             if let Some(g) = e.iid {
                 let i = items.interface_or_new(g);
                 items.all[i].source(&source);
             }
         }
-        for c in &f.classes {
-            if let Some(g) = c.clsid {
-                let i = items.find(g, |k| k == Kind::Coclass).unwrap_or_else(|| items.add(Kind::Coclass, c.name.clone(), rank::SYMBOLS, Some(g.into())));
+        for (ci, c) in f.classes.iter().enumerate() {
+            for g in made.clsids(fi, ci, c) {
+                let i = items.find(g, |k| k == Kind::Coclass).unwrap_or_else(|| items.add(Kind::Coclass, placeholder("CLSID", g), rank::NONE, Some(g.into())));
                 let e = &mut items.all[i];
                 e.source(&source);
-                e.alias(&c.name);
+                if made.unsure.contains(g) {
+                    continue;
+                }
+                let name = activation::plain_name(&c.name);
+                if e.name_rank == rank::NONE {
+                    after_class.entry(i).or_insert_with(|| name.to_string());
+                } else {
+                    e.alias(name);
+                }
             }
         }
     }
@@ -456,6 +471,14 @@ fn merge(facts: &Facts, clock: &mut Clock) -> Catalog {
             }
         }
     }
+    for (i, n) in after_class {
+        let e = &mut items.all[i];
+        if e.name_rank == rank::NONE {
+            e.propose(&n, rank::SYMBOLS);
+        } else {
+            e.alias(&n);
+        }
+    }
     generics::merge(&facts.winmd, &facts.headers.sdk_version, &mut items);
     registrations::name_stub_classes(&mut items);
     eprintln!("names from symbols: {} by the IID's own, {} by patterns", by_symbols[1], by_symbols[0]);
@@ -465,7 +488,7 @@ fn merge(facts: &Facts, clock: &mut Clock) -> Catalog {
     sort(&mut items);
     shapes(&mut items, &files, &proxies, &hints, &facts.headers.aw_macros.iter().map(String::as_str).collect());
     clock.lap("shapes");
-    let classes = implementations(&files, &mut comps, &items);
+    let classes = implementations(&files, &made, &mut comps, &items);
     link::signatures(&mut items);
     clock.lap("links");
 

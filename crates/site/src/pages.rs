@@ -35,7 +35,7 @@ impl<'a> Reverse<'a> {
                     r.implementers.entry(i).or_default().push((n, &a.kind));
                 }
             }
-            if let Some(i) = k.coclass {
+            for &i in &k.coclasses {
                 r.classes.entry(i).or_default().push(n);
             }
         }
@@ -57,7 +57,7 @@ impl<'a> Reverse<'a> {
         for v in r.implementers.values_mut() {
             let key = |&(n, how): &(usize, &'a str)| {
                 let k = &c.classes[n];
-                (k.coclass.is_none(), &k.name, &k.file, k.vftable, k.coclass, how)
+                (k.coclasses.is_empty(), &k.name, &k.file, k.vftable, &k.coclasses, how)
             };
             v.sort_by_key(key);
             v.dedup_by_key(|x| key(x));
@@ -194,26 +194,33 @@ impl<'p, 'a> Page<'p, 'a> {
         json!({"class": c.name, "found": c.found, "partial": c.partial, "interfaces": rows})
     }
 
+    fn clsids(&mut self, c: &'a Class) -> Vec<&'a str> {
+        c.coclasses.iter().filter_map(|&i| self.by_guid(i)).collect()
+    }
+
     /// Classes whose vftables were folded and that answer the same are listed as one.
     fn implementation(mut self, page: usize, i: &'a Implementation<'a>) -> Value {
-        let mut classes: Vec<(Vec<&str>, Value)> = Vec::new();
+        let mut classes: Vec<(Vec<&str>, Vec<&str>, Value)> = Vec::new();
         for c in &i.classes {
             let mut v = self.class(c);
-            let o = v.as_object_mut().unwrap();
-            o.remove("class");
-            if let Some(g) = c.coclass.and_then(|i| self.by_guid(i)) {
-                o.insert("clsid".into(), json!(g));
+            v.as_object_mut().unwrap().remove("class");
+            let at = classes.iter().position(|(.., same)| *same == v).unwrap_or_else(|| {
+                classes.push((vec![], vec![], v));
+                classes.len() - 1
+            });
+            let (names, clsids, _) = &mut classes[at];
+            if !names.contains(&c.name.as_str()) {
+                names.push(&c.name);
             }
-            match classes.iter_mut().find(|(_, same)| *same == v) {
-                Some((names, _)) if names.contains(&c.name.as_str()) => {}
-                Some((names, _)) => names.push(&c.name),
-                None => classes.push((vec![&c.name], v)),
-            }
+            clsids.extend(self.clsids(c));
         }
         let classes: Vec<Value> = classes
             .into_iter()
-            .map(|(names, mut v)| {
+            .map(|(names, clsids, mut v)| {
                 v["names"] = json!(names);
+                if !clsids.is_empty() {
+                    v["clsids"] = json!(clsids);
+                }
                 v
             })
             .collect();
@@ -285,14 +292,21 @@ impl<'p, 'a> Page<'p, 'a> {
             v["file"] = json!(c.file);
             v["component"] = self.component(c.component);
             v["url"] = json!(self.pages.implementations.url(n));
+            // It may just as well be one of these.
+            let mut twins: Vec<&str> = self.pages.implementations.at(n).map(|i| i.classes.iter().map(|k| k.name.as_str()).filter(|k| *k != c.name).collect()).unwrap_or_default();
+            twins.sort();
+            twins.dedup();
+            if !twins.is_empty() {
+                v["twins"] = json!(twins);
+            }
             v
         });
         put("classes", classes.collect());
         if let Some(v) = reverse.implementers.get(&id) {
             let rows = v.iter().take(MAX_IMPLEMENTERS).map(|&(n, how)| {
                 let c = &self.pages.catalog.classes[n];
-                let clsid = c.coclass.and_then(|i| self.by_guid(i));
-                json!({"class": c.name, "file": c.file, "kind": how, "found": c.found, "clsid": clsid, "url": self.pages.implementations.url(n)})
+                let clsids = self.clsids(c);
+                json!({"class": c.name, "file": c.file, "kind": how, "found": c.found, "clsids": clsids, "url": self.pages.implementations.url(n)})
             });
             put("implementers", rows.collect());
             put("implementers_count", json!(v.len()));

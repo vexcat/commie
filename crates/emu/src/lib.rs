@@ -1,4 +1,5 @@
-//! What a QueryInterface answers, found by running it.
+//! Runs COM functions of x64 binaries: what a QueryInterface answers, and (`activate`) what class
+//! factories create.
 //!
 //! A small x64 interpreter runs the function on a made-up object with an IID whose 16
 //! bytes are tracked ("shadowed") through registers, memory and flags. Whenever the code
@@ -22,6 +23,8 @@ use iced_x86::{Code, Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+pub mod activate;
 
 pub const THIS: u64 = 0x1000_0000_0000;
 const IIDP: u64 = 0x2000_0000_0000;
@@ -207,6 +210,8 @@ enum Hook {
     AtlQi,
     Opaque,
     Die,
+    /// Only when activating (`activate.rs`).
+    Live(activate::Model),
 }
 
 fn hook(names: &[String]) -> Hook {
@@ -260,6 +265,9 @@ pub struct Emu<'i, 'a> {
     hooks: RefCell<FxHashMap<u64, Hook>>,
     /// Helpers that could not be run to their end: their results are opaque.
     hopeless: RefCell<FxHashSet<u64>>,
+    models: RefCell<FxHashMap<u64, Option<activate::Model>>>,
+    /// Print what activations do.
+    pub trace: bool,
 }
 
 enum Stop {
@@ -294,6 +302,9 @@ struct Run<'e, 'i, 'a> {
     /// were when it started, the steps it took, and whether it saw anything opaque. It is
     /// not searched; if its course depended on something opaque, so does its result.
     helper: Option<(usize, u64, usize, bool)>,
+    /// Activating: allocations and statics work, and a helper that fails is left early
+    /// instead of given up on.
+    live: Option<activate::Live>,
 }
 
 /// State shared by all runs of one search.
@@ -339,7 +350,7 @@ const FILL: [u8; 16] = [0x5b, 0xd1, 0x9a, 0x37, 0xc6, 0x4e, 0xe3, 0x72, 0x1d, 0x
 
 impl<'i, 'a> Emu<'i, 'a> {
     pub fn new(img: &'i Image<'a>, pubs: &'i Publics) -> Self {
-        Emu { img, pubs, code: Default::default(), hooks: Default::default(), hopeless: Default::default() }
+        Emu { img, pubs, code: Default::default(), hooks: Default::default(), hopeless: Default::default(), models: Default::default(), trace: false }
     }
 
     pub fn names(&self, va: u64) -> &'i [String] {
@@ -401,6 +412,7 @@ impl<'i, 'a> Emu<'i, 'a> {
             forwarded: None,
             runtime: false,
             helper: None,
+            live: None,
         };
         for i in 0..16 {
             r.r[i] = Val::t(0x7700 + i as u64, OPQ, 8);
@@ -603,6 +615,12 @@ impl Run<'_, '_, '_> {
         if let Some(&v) = self.known.get(&at).filter(|_| at != 0) {
             return v;
         }
+        if self.live.is_some() {
+            // Not a failure HRESULT.
+            while self.origins.len() + 1 & 0x800 != 0 {
+                self.origins.push((0, String::new()));
+            }
+        }
         self.origins.push((at, what.to_string()));
         let v = HEAP + ((self.origins.len() as u64) << 20);
         if at != 0 {
@@ -637,6 +655,8 @@ impl Run<'_, '_, '_> {
                 *x = (o + i + 1) as u8;
             }
             (self.pin.v[o..o + 8].try_into().unwrap(), s)
+        } else if let Some(v) = self.live_cell(k) {
+            (v.to_le_bytes(), [0; 8])
         } else {
             (self.made_up(k, "").to_le_bytes(), [OPQ; 8])
         };
@@ -876,6 +896,8 @@ impl Run<'_, '_, '_> {
         match i.op_kind(k) {
             OpKind::Register => i.op_register(k).size(),
             OpKind::Memory => i.memory_size().size(),
+            // `push 1`
+            _ if k == 0 => 8,
             _ => self.op_size(i, 0),
         }
     }
@@ -1024,13 +1046,15 @@ impl Run<'_, '_, '_> {
         let pc = i.ip();
         let (mut c, order) = self.cond(i);
         let t = self.f.taint;
+        // Once loaded, image data is what it is: tables in it end.
+        let patience = if self.live.is_some() && t == GLB { 5000 } else { 6 };
         if let Some(h) = &mut self.helper {
             if t == OPQ || t == GLB {
                 h.3 = true;
                 let r = self.repeats.entry(pc).or_default();
                 *r += 1;
-                if *r > 6 {
-                    c = if *r > 12 { *r % 2 == 0 } else { !c };
+                if *r > patience {
+                    c = if *r > 2 * patience { *r % 2 == 0 } else { !c };
                 }
             }
             return c;
@@ -1045,10 +1069,10 @@ impl Run<'_, '_, '_> {
             if let Some(&d) = self.forced.get(n) {
                 c = d;
             } else {
-                if reps > 6 {
+                if reps > patience {
                     // A walk over made-up data that never ends by itself.
                     c = !c;
-                    if reps > 12 {
+                    if reps > 2 * patience {
                         c = reps % 2 == 0;
                     }
                 }
@@ -1084,6 +1108,9 @@ impl Run<'_, '_, '_> {
         }
         if let Some(&f) = self.funcs.last() {
             self.s.edge_func.insert(pc, f);
+        }
+        if (t == OPQ || t == GLB) && self.e.trace && self.live.is_some() {
+            eprintln!("{:1$}? {2:x} {3}{4}", "", self.funcs.len(), pc - self.e.img.base, c, if t == GLB { " global" } else { "" });
         }
         let e = self.s.edges.entry(pc).or_default();
         if c {
@@ -1128,12 +1155,17 @@ impl Run<'_, '_, '_> {
         for a in args {
             if a.v == PPV && self.peek(PPV, 8).v != 0 {
                 // Already answered: a leftover register.
+            } else if a.v == PPV && self.live.is_some() && takes_no_iid(what.trim_end_matches("()")) {
+                // Also left over.
             } else if a.v == PPV {
                 let v = self.made_up(0, what);
                 self.store(PPV, Val::t(v, OPQ, 8), 8);
             } else if (STACK - 0x100000..STACK).contains(&a.v) {
                 let c = self.cell(a.v);
-                if !c.1.iter().any(|&b| raw(b)) {
+                // (When activating, a pointer that is already there says the register is left over.)
+                let held = u64::from_le_bytes(c.0);
+                let kept = self.live.is_some() && c.1.iter().all(|&b| b == 0) && (self.e.img.inside(held) || (HEAP..IMPORT).contains(&held));
+                if !kept && !c.1.iter().any(|&b| raw(b)) {
                     let v = self.made_up(0, what);
                     self.store(a.v & !7, Val::t(v, OPQ, 8), 8);
                 }
@@ -1151,12 +1183,15 @@ impl Run<'_, '_, '_> {
     /// Enter `t`; `Ok(Some(pc))` to continue there, `Ok(None)` if it was done in place.
     fn enter(&mut self, t: Val) -> Result<Option<u64>, Stop> {
         let a = t.v;
+        if self.e.trace && self.live.is_some() {
+            self.trace_call(a);
+        }
         let passes_iid = [1, 2, 8, 9].iter().any(|&r| self.r[r].v == IIDP || raw(self.r[r].s[0]));
         if self.e.img.inside(a) {
             if !self.e.is_code(a) {
                 return Err(Stop::Gap("call into data".into()));
             }
-            let h = self.e.hook(a);
+            let h = self.model(a).map(Hook::Live).unwrap_or_else(|| self.e.hook(a));
             if h == Hook::Run {
                 let rcx = self.r[1].v;
                 if passes_iid {
@@ -1168,11 +1203,17 @@ impl Run<'_, '_, '_> {
                 return Ok(Some(a));
             }
             let what = self.e.names(a).first().cloned().unwrap_or_default();
+            if let Hook::Live(m) = h {
+                return self.act(m, &what);
+            }
             return self.apply(h, &what).map(|_| None);
         }
         if (IMPORT..IMPORT + REGION).contains(&a) {
             let name = self.e.img.iat.get(&(a - IMPORT + self.e.img.base)).cloned().unwrap_or_default();
-            let h = import_hook(&name);
+            let h = self.live.as_ref().and_then(|_| activate::import_model(&name)).map(Hook::Live).unwrap_or_else(|| import_hook(&name));
+            if let Hook::Live(m) = h {
+                return self.act(m, &name);
+            }
             if h == Hook::Opaque && passes_iid && !takes_no_iid(&name) {
                 if name.contains("QueryInterface") {
                     // A base class's in another DLL.
@@ -1227,9 +1268,15 @@ impl Run<'_, '_, '_> {
 
     fn apply(&mut self, h: Hook, what: &str) -> Result<(), Stop> {
         match h {
-            Hook::Run | Hook::Nop => {}
+            Hook::Run | Hook::Nop | Hook::Live(_) => {}
             Hook::Die => return Err(Stop::Died),
-            Hook::Opaque => self.clobber(&format!("{what}()").replace("()()", "()")),
+            Hook::Opaque => {
+                self.clobber(&format!("{what}()").replace("()()", "()"));
+                if self.live.is_some() && activate::zero_is_success(what) {
+                    // Opaque still: failure is looked at next.
+                    self.r[0].v = 0;
+                }
+            }
             Hook::Memcmp | Hook::IsEqualGuid => {
                 let (a, b) = (self.r[1].v, self.r[2].v);
                 let n = if h == Hook::Memcmp { (self.r[8].v).min(16) as usize } else { 16 };
@@ -1362,6 +1409,9 @@ impl Run<'_, '_, '_> {
 
     fn leave(&mut self) {
         self.funcs.pop();
+        if let Some(l) = &mut self.live {
+            l.frames.truncate(l.frames.partition_point(|f| f.depth < self.funcs.len()));
+        }
         if let Some((depth, _, _, opaque)) = self.helper {
             if self.funcs.len() <= depth {
                 self.helper = None;
@@ -1383,7 +1433,7 @@ impl Run<'_, '_, '_> {
     fn go(&mut self, entry: u64) -> Stop {
         let mut pc = entry;
         self.s.iid_funcs.insert(entry);
-        for _ in 0..MAX_STEPS {
+        for _ in 0..if self.live.is_some() { activate::MAX_STEPS } else { MAX_STEPS } {
             if pc == RET {
                 return Stop::Returned;
             }
@@ -1392,14 +1442,14 @@ impl Run<'_, '_, '_> {
             self.s.steps += 1;
             if let Some(h) = &mut self.helper {
                 h.2 += 1;
-                if h.2 > 3000 {
+                if h.2 > if self.live.is_some() { activate::HELPER_STEPS } else { 3000 } {
                     return Stop::Gap("run too long".into());
                 }
             }
             let next = i.next_ip();
             match i.flow_control() {
                 FlowControl::Next => {
-                    if let Err(m) = self.step(&i) {
+                    if let Err(m) = self.step(&i).or_else(|m| if self.live.is_some() { self.skip(&i) } else { Err(m) }) {
                         return Stop::Gap(format!("instruction {m:?}"));
                     }
                     pc = next;
@@ -1445,6 +1495,7 @@ impl Run<'_, '_, '_> {
                                 }
                                 self.helper = Some((self.funcs.len(), a, 0, false));
                             }
+                            self.frame(next);
                             self.push(Val::k(next));
                             self.funcs.push(a);
                             if self.funcs.len() > 64 {
@@ -1784,6 +1835,10 @@ impl Run<'_, '_, '_> {
                 let count = if i.has_rep_prefix() { self.r[1].v } else { 1 };
                 if count > 4096 || mix(&self.r[1].s) == OPQ && i.has_rep_prefix() {
                     return Err(m);
+                }
+                if let (Some(h), true) = (&mut self.helper, self.live.is_some()) {
+                    h.2 += count as usize / 2;
+                    self.s.steps += count as usize / 2;
                 }
                 for _ in 0..count {
                     let v = if matches!(m, M::Stosb | M::Stosd | M::Stosq) { self.r[0].trunc(w) } else { self.load(self.r[6].v, w) };

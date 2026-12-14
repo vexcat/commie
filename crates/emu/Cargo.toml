@@ -1,0 +1,11 @@
+[package]
+name = "commie-emu"
+description = "Runs COM functions of x64 binaries to see what they do"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+commie-assets.workspace = true
+iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info", "fast_fmt"] }
+rustc-hash = "2.1.4"

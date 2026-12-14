@@ -22,8 +22,26 @@ pub fn parse(s: &str) -> Option<String> {
     ok.then(|| t.to_ascii_lowercase())
 }
 
+/// The 16 bytes in memory of a GUID spelled as `format` does.
+pub fn bytes(s: &str) -> Option<[u8; 16]> {
+    let s = parse(s)?;
+    let digits: Vec<u8> = s.bytes().filter(|&b| b != b'-').map(|b| (b as char).to_digit(16).unwrap() as u8).collect();
+    let mut b: [u8; 16] = std::array::from_fn(|i| digits[2 * i] << 4 | digits[2 * i + 1]);
+    b[..4].reverse();
+    b[4..6].reverse();
+    b[6..8].reverse();
+    Some(b)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bytes() {
+        let g = "ac889b17-df54-4854-a439-d7b68d1e16e8";
+        assert_eq!(super::format(&super::bytes(g).unwrap()), g);
+        assert_eq!(super::bytes(g).unwrap()[..4], [0x17, 0x9b, 0x88, 0xac]);
+    }
+
     #[test]
     fn parses() {
         assert_eq!(super::parse("{00000000-0000-0000-C000-000000000046}").as_deref(), Some(super::IUNKNOWN));

@@ -15,7 +15,8 @@ on its own:
 | Merging | `crates/merge` | `commie merge` | `out/catalog.json` |
 | Site building | `crates/site` | `commie site` | `out/site/` |
 
-`crates/core` has what all of them need (GUIDs, decorated names, JSON files), `crates/cli` the command.
+`crates/core` has what all of them need (GUIDs, decorated names, JSON files), `crates/emu` the x64 interpreter
+that two strategies run code with, `crates/cli` the command.
 
 ```sh
 cargo build --release; alias commie=target/release/commie
@@ -25,7 +26,7 @@ commie assets windows --iso Windows11.iso --lof LOF.iso --build 26300
 commie assets symbols --build 26300
 
 commie facts                                    # every strategy, about 3 minutes
-commie merge                                    # about 10 seconds
+commie merge                                    # about 20 seconds
 commie site --url https://com.mirainu.co        # about 10 seconds; the URL is where it will be published
 
 node crates/site/dev.mjs out/site 8787 [host]   # local preview (runs the worker)
@@ -186,7 +187,7 @@ offset, and kind (plain, aggregate, tear-off, chained map, handler, ...). `__obj
 ### `queryinterface`
 
 What every QueryInterface answers (inline comparisons, WRL, C++/WinRT, C++/CX, `QISearch` tables,
-home-grown tables), by running it. `emu.rs` is the engine, `mod.rs` works out the classes.
+home-grown tables), by running it. `crates/emu` is the engine, `queryinterface.rs` works out the classes.
 
 * **Classes:** the unit is a class's vftables (`??_7CFoo@@6BIFoo@@@`) whose slot 0 is a COM
   QueryInterface. Each slot 0 is run until it reaches the function they share; `this` there
@@ -226,6 +227,26 @@ a bug here, since fixed. angr does not finish on the classes with gaps, so it ca
 those.
 
 `commie qi --file <dll> --class <text>` prints the classes whose vftable symbols contain the text.
+
+### `activation`
+
+What the class factories of every DLL with a `DllGetClassObject` create, by running them (`crates/emu/src/activate.rs`).
+
+* **Loading:** the static initializers, `DllMain` and MFC's `InitInstance` run first, because object maps and
+  factories are often put together there. A function that fails is left, and the rest goes on.
+* **CLSIDs:** `DllGetClassObject` is searched like a QueryInterface: what it compares its argument with are
+  the CLSIDs it knows, registered or not. Those that manifests register for the DLL are tried too.
+* **Creation:** for each, `DllGetClassObject` runs again and then the factory's `CreateInstance`. Allocations
+  work, and other DLLs' functions succeed. What isn't determined is tried both ways. The vftables in the object
+  that comes back are the result, the likeliest first.
+* A DLL that has a factory for whatever it is asked (`any`) is found out with a made-up CLSID. Only CLSIDs it treats
+  differently, or that are registered, are kept.
+
+Of the 5,524 CLSIDs that are registered for an x64 DLL and occur in it (without proxy/stubs), 5,056 give an object. The
+others mostly come from another DLL's function (`others`), or fail for lack of something at run time. .NET classes, EXE
+servers and DLLs without symbols aren't covered.
+
+`commie activate --file <dll>` prints a DLL's factories, and with `--trace <clsid>` every call on the way to one object.
 
 ### `vftables`
 
@@ -289,6 +310,10 @@ are used.
 vftables. A class's interface pairs with the vftable at its offset, if everything the class
 answers fits its vftables. COM maps don't list IUnknown; it is added where ATL finds it, at the first entry
 (executed QueryInterfaces of the same classes say so 5,918 times, and something else 6 times).
+
+**CLSIDs** belong to the class whose vftables are in what the class factory made (`activation.rs`), or that ATL's object map
+says; both know 916, and agree on 915. 5,864 coclasses have a class this way. The linker folds identical vftables, so 106 of
+them may as well be another class; pages say so. Coclasses that nothing else names are called after their class.
 
 **Undeclared interfaces** are reconstructed (`reconstruct.rs`):
 

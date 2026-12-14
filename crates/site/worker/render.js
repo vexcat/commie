@@ -196,16 +196,22 @@ function answersTable(c, e) {
     + `<table class="vt atl"><thead><tr><th>Interface</th><th>Entry</th><th>Offset</th>${functions ? '<th>Implementation</th>' : ''}</tr></thead><tbody>${rows}</tbody></table>`;
 }
 
+// The first few of some GUIDs.
+function guidList(gs, e, max = 3) {
+  return (gs || []).slice(0, max).map(g => guidHtml(g, e)).join(', ') + ((gs || []).length > max ? `, \u2026 (${gs.length})` : '');
+}
+
 function renderClasses(e) {
   let h = '';
   for (const c of e.classes || []) {
-    h += `<h3>Implementation</h3><p>${classHtml(c.class, c.url)} in <code>${esc(c.file)}</code> (${FOUND[c.found]}) &middot; ${componentHtml(c.component)}</p>${answersTable(c, e)}`;
+    h += `<h3>Implementation</h3><p>${classHtml(c.class, c.url)} in <code>${esc(c.file)}</code> (${FOUND[c.found]}) &middot; ${componentHtml(c.component)}</p>`
+      + `${c.twins ? `<p class="note">The linker gave it the same vtable as ${c.twins.map(n => `<code>${esc(n)}</code>`).join(', ')}.</p>` : ''}${answersTable(c, e)}`;
   }
   const ib = e.implementers;
   if (ib) {
     const more = e.implementers_count > ib.length ? ` (first ${ib.length} of ${e.implementers_count})` : '';
     h += `<h3>Implementations${more}</h3><table class="vt"><thead><tr><th>Class</th><th>CLSID</th><th>File</th><th>Entry</th><th>Found in</th></tr></thead><tbody>${ib.map(r =>
-      `<tr class="own"><td>${classHtml(r.class, r.url)}</td><td>${r.clsid ? guidHtml(r.clsid, e) : ''}</td><td><code>${esc(r.file)}</code></td><td>${esc(ANSWERS[r.kind] ?? r.kind)}</td><td>${esc(FOUND[r.found])}</td></tr>`).join('')}</tbody></table>`;
+      `<tr class="own"><td>${classHtml(r.class, r.url)}</td><td>${guidList(r.clsids, e)}</td><td><code>${esc(r.file)}</code></td><td>${esc(ANSWERS[r.kind] ?? r.kind)}</td><td>${esc(FOUND[r.found])}</td></tr>`).join('')}</tbody></table>`;
   }
   return h;
 }
@@ -338,7 +344,7 @@ export function implementationPage(e) {
     // What it is called, unless the heading says so.
     const also = e.classes.length > 1 ? codes(c.names) : codes(c.names.slice(1));
     h += `<h3>Interfaces</h3>${also && `<p class="aliases">${e.classes.length > 1 ? 'Of' : 'Also:'} ${also}</p>`}`
-      + `${c.clsid ? `<p>Implements ${guidHtml(c.clsid, e)}</p>` : ''}<p class="src">Found in ${FOUND[c.found]}</p>${answersTable(c, e)}`;
+      + `${c.clsids ? `<p>Implements ${guidList(c.clsids, e, 50)}</p>` : ''}<p class="src">Found in ${FOUND[c.found]}</p>${answersTable(c, e)}`;
   }
   return {
     title: clip(`${e.name} (${file}+${hex(e.rva)})`),
