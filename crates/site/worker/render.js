@@ -349,14 +349,44 @@ export function implementationPage(e) {
   };
 }
 
+// What the home page suggests searching for: [what, note, searches]. (Each finds something in build 26300.)
+const EXAMPLES = [
+  ['Interfaces', 'Methods, signatures and vtable offsets, and who implements them.',
+    ['IShellItem2', 'ITaskbarList3', 'IAudioClient', 'ID3D12Device']],
+  ['Undocumented interfaces', 'Not declared in the SDK; reconstructed from the binaries of Windows.',
+    ['IVirtualDesktopManagerInternal', 'IPolicyConfig']],
+  ['Methods', 'As Interface::Method, or any part of that.',
+    ['IShellItem::GetDisplayName', 'IDispatch::Invoke', 'IVirtualDesktopManagerInternal::SwitchDesktop']],
+  ['Classes', 'By name or ProgID, with how they are registered.',
+    ['FileOpenDialog', 'ShellWindows', 'Scripting.FileSystemObject', 'WScript.Shell']],
+  ['WinRT types', 'By full name or part of it, generic instantiations too.',
+    ['Windows.Storage.StorageFile', 'Windows.UI.Notifications.ToastNotification', 'IVector<String>']],
+  ['GUIDs', 'IID, CLSID or any other, with or without braces. The first 8 digits are enough.',
+    ['{9BA05972-F6A8-11CF-A442-00A0C90A8F39}', '000214e6']],
+  ['Property keys and named GUIDs', 'Constants from the SDK headers.',
+    ['PKEY_Title', 'PKEY_Device_FriendlyName', 'KSCATEGORY_AUDIO', 'GUID_DEVINTERFACE_DISK']],
+  ['Type libraries', 'By name or description, with the types they define.',
+    ['UIAutomationClient', 'Microsoft Scripting Runtime']],
+];
+
+// Plurals of the kinds in meta.json's counts, where adding an s isn't enough.
+const PLURALS = { alias: 'aliases', coclass: 'coclasses', appid: 'AppIDs', guid: 'other GUIDs', propertykey: 'property keys', devpropkey: 'device property keys',
+  runtimeclass: 'runtime classes', typelib: 'type libraries', vclass: 'C++ classes' };
+
 export function homePage(m) {
+  const counts = Object.entries(m.counts).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${v.toLocaleString('en-US')} ${esc(PLURALS[k] || `${k}s`)}`);
+  const searches = qs => qs.map(q => `<li><a href="/?q=${encodeURIComponent(q)}">${esc(q)}</a></li>`).join('');
   return {
     title: 'COM/WinRT Interface Index',
     description: `Searchable database of Windows COM and WinRT interfaces, their methods and vtable offsets, classes, registrations and GUIDs. Windows SDK ${m.sdk}, Windows build ${m.windows}.`,
     path: '/',
-    main: `<p>Windows SDK ${esc(m.sdk)}, Windows build ${esc(m.windows)}: ${Object.entries(m.counts).map(([k, v]) => `${v.toLocaleString('en-US')} ${esc(k)}`).join(', ')}.</p>
-<p>Search by name (3+ characters; <code>IFoo::Method</code> works) or paste a GUID.</p>
-<p class="sources">Indexed using <a href="https://github.com/vexcat/commie">commie</a>.</p>`,
+    main: `<h1>COM/WinRT Interface Index</h1>
+<p>The COM and WinRT interfaces, classes, registrations and GUIDs of Windows build ${esc(m.windows)} and Windows SDK ${esc(m.sdk)}. Search by name (3 or more characters, any part of it) or GUID.</p>
+<h2 class="home">Things to search for</h2>
+<dl class="examples">${EXAMPLES.map(([what, note, qs]) => `
+<div><dt>${esc(what)}</dt><dd>${esc(note)}<ul>${searches(qs)}</ul></dd></div>`).join('')}
+</dl>
+<p class="sources">Indexed: ${counts.join(', ')}.<br>Built with <a href="https://github.com/vexcat/commie">commie</a>.</p>`,
   };
 }
 

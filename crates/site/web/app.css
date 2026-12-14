@@ -4,9 +4,10 @@
 }
 * { box-sizing: border-box; }
 body { margin:0; font:15px/1.5 system-ui, sans-serif; color:var(--fg); background:var(--bg); }
-header { display:flex; gap:1rem; align-items:center; padding:.75rem 1.25rem; border-bottom:1px solid var(--line); position:sticky; top:0; background:var(--bg); }
+/* Its contents line up with main's; its border goes across the window. */
+header { display:flex; gap:1rem; align-items:center; padding:.75rem calc(max(0px, (100% - 80rem) / 2) + 1.25rem); border-bottom:1px solid var(--line); position:sticky; top:0; background:var(--bg); }
 #q { flex:1; max-width:44rem; font:inherit; padding:.45rem .7rem; border:1px solid var(--line); border-radius:6px; background:var(--own); color:var(--fg); }
-main { padding:1rem 1.25rem 3rem; max-width:80rem; }
+main { margin:0 auto; padding:1rem 1.25rem 3rem; max-width:80rem; }
 a { color:var(--acc); }
 code, .vt, .sig { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size:13px; }
 h1 { margin:.1rem 0 .5rem; font-size:1.6rem; word-break:break-all; }
@@ -53,3 +54,9 @@ ol.impl { margin:.25rem 0; padding-left:2.5rem; }
 .vt.reg td.rv .sub, .vt.reg td.rv .val { margin-left:1.25rem; }
 .vt.reg code { overflow-wrap:anywhere; }
 .vt.reg code.bin { display:inline-block; max-height:3.2em; max-width:48rem; overflow:auto; vertical-align:top; }
+h2.home { font-size:1.15rem; margin:1.5rem 0 .75rem; }
+.examples { margin:0; display:grid; grid-template-columns:repeat(auto-fill, minmax(min(24rem, 100%), 1fr)); gap:1.25rem 2rem; }
+.examples dt { font-weight:600; }
+.examples dd { margin:0; color:var(--mut); font-size:14px; }
+.examples ul { list-style:none; margin:.3rem 0 0; padding:0; display:flex; flex-wrap:wrap; gap:.2rem 1rem; }
+.examples li { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size:13px; overflow-wrap:anywhere; min-width:0; }
