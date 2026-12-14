@@ -230,7 +230,8 @@ those.
 
 ### `activation`
 
-What the class factories of every DLL with a `DllGetClassObject` create, by running them (`crates/emu/src/activate.rs`).
+What class factories create, by running them (`crates/emu/src/activate.rs`): those of every DLL with a `DllGetClassObject`,
+and those that servers (EXEs, and the DLLs of services) give to `CoRegisterClassObject`.
 
 * **Loading:** the static initializers, `DllMain` and MFC's `InitInstance` run first, because object maps and
   factories are often put together there. A function that fails is left, and the rest goes on.
@@ -242,15 +243,22 @@ What the class factories of every DLL with a `DllGetClassObject` create, by runn
 * **Queries:** the first object's QueryInterface is then searched like any other, but with everything the object
   holds in memory, so it is known whom it hands a query to. Constructors and functions called `CFoo_CreateInstance`
   that ran on the way are kept too (`makers`): they name the class.
+* **Servers:** the functions that call `CoRegisterClassObject` are run, and those that lead there, up to `main`
+  (`server.rs`). Threads, service entry points and callbacks into an apartment run at once. What arrives with a known CLSID
+  and an object of the binary's is the factory, with everything in memory then. Proxy/stub factories aren't the binary's.
 * A DLL that has a factory for whatever it is asked (`any`) is found out with a made-up CLSID. Only CLSIDs it treats
   differently, or that are registered, are kept.
 
 Of the 5,974 registrations of a CLSID for an x64 DLL (without proxy/stubs), 5,129 give an object. Of the others, some come
 from another DLL's function (`others`), some aren't in the DLL at all, and the rest fail for lack of something at run
 time. DLLs without symbols work too, if their object map is there once they are loaded: `sapi.dll`'s is, `wmp.dll`'s isn't.
-.NET classes and EXE servers aren't covered.
+.NET classes aren't covered.
 
-`commie activate --file <dll>` prints a DLL's factories, and with `--trace <clsid>` every call on the way to one object.
+Servers register 388 CLSIDs, and 350 of them give an object. Of the 229 that have a `LocalServer32`, 177 give one in some
+binary, and of the 243 that run in a service, 168. Among the rest are binaries without symbols (`searchindexer.exe`),
+classes whose registration wasn't found in any binary, and factories that fail for lack of something at run time.
+
+`commie activate --file <binary>` prints a binary's factories, and with `--trace <clsid>` every call on the way to one object.
 
 ### `vftables`
 
@@ -322,9 +330,9 @@ makes it for, and if there is none, the RVA of the main vftable. A vftable by it
 identical ones: one class in eight shares its.
 
 **CLSIDs** belong to the class whose vftables are in what the class factory made (`activation.rs`), or that ATL's object map
-says; both know 916, and agree on 915. The linker folds identical vftables, so a vftable may be named after another class,
+says; both know 967, and agree on 966. The linker folds identical vftables, so a vftable may be named after another class,
 often a base. The constructors and creating functions that ran, the object's other vftables and its factory's say which class
-it is. A class that wouldn't answer what the object does is ruled out. 6,214 coclasses have a class this way. Coclasses that
+it is. A class that wouldn't answer what the object does is ruled out. 6,507 coclasses have a class this way. Coclasses that
 nothing else names are called after their class.
 
 An object whose class no other strategy found (C-style vtables, folded or missing symbols) becomes a class with what it

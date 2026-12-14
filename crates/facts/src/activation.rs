@@ -1,5 +1,6 @@
-//! What the class factories of DLLs create, by running `DllGetClassObject` and then the
-//! factory's `CreateInstance` (`commie_emu::activate`).
+//! What class factories create, by getting them and running their `CreateInstance`
+//! (`commie_emu::activate`). DLLs have a `DllGetClassObject`; servers (EXEs, and the DLLs of
+//! services) call `CoRegisterClassObject` (`commie_emu::server`).
 //!
 //! `DllGetClassObject` itself says which CLSIDs it knows. Those that Windows registers for the
 //! DLL are tried too, because some tables are only there at run time.
@@ -9,7 +10,7 @@ use commie_assets::image::Image;
 use commie_assets::symbols::Publics;
 use commie_assets::windows::{CompFile, current_manifests};
 use commie_core::guid;
-use commie_emu::activate::{Activation, Made};
+use commie_emu::activate::{Activation, Made, Source};
 use commie_emu::{Emu, Outcome, Report};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -44,7 +45,12 @@ pub struct ActivationFile {
 #[derive(Serialize, Deserialize)]
 pub struct Activated {
     pub clsid: String,
-    /// RVA of the factory's vftable.
+    /// A server registers the factory (`CoRegisterClassObject`), rather than `DllGetClassObject`
+    /// giving it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub server: bool,
+    /// RVA of the factory's vftable. A server may register an object that isn't a factory; then
+    /// that is what clients get, and the only object.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub factory: Option<u32>,
     /// What `CreateInstance` gave, in the order it was seen. Several if it depends on something
@@ -143,7 +149,7 @@ fn query(r: Report) -> Query {
 fn fact(emu: &Emu, a: Activation) -> Activated {
     let img = emu.img;
     let rva = |v: u64| (v - img.base) as u32;
-    let mut out = Activated { clsid: guid::format(&a.clsid), factory: a.factory.map(rva), objects: vec![], query: None, others: vec![], failures: vec![], runs: a.runs };
+    let mut out = Activated { clsid: guid::format(&a.clsid), server: false, factory: a.factory.map(rva), objects: vec![], query: None, others: vec![], failures: vec![], runs: a.runs };
     for m in a.made {
         match m {
             Made::Object { vftables, at } => out.objects.push(Object { vftables: vftables.into_iter().map(|(o, v)| (o, rva(v))).collect(), at }),
@@ -167,15 +173,29 @@ fn fact(emu: &Emu, a: Activation) -> Activated {
 }
 
 fn read(f: &CompFile, img: &Image, pubs: Option<&Publics>, registered: &HashMap<String, BTreeSet<[u8; 16]>>) -> Option<ActivationFile> {
-    let entry = img.export("DllGetClassObject")?;
+    let entry = img.export("DllGetClassObject");
     let name = f.path.rsplit('\\').next().unwrap_or(&f.path);
     let also: Vec<[u8; 16]> = registered.get(name).into_iter().flatten().copied().collect();
     let none = Publics::default();
     let pubs = pubs.unwrap_or(&none);
     let emu = Emu::new(img, pubs);
     let t = std::time::Instant::now();
-    let a = emu.activations(entry, &emu.load(), &also);
-    let classes: Vec<Activated> = a.classes.into_iter().map(|c| fact(&emu, c)).collect();
+    if entry.is_none() && !emu.registers() {
+        return None;
+    }
+    let loaded = emu.load();
+    let a = entry.map(|f| emu.activations(f, &loaded, &also)).unwrap_or_default();
+    let mut classes: Vec<Activated> = a.classes.into_iter().map(|c| fact(&emu, c)).collect();
+    if emu.registers() {
+        for (clsid, r) in emu.registrations(&loaded) {
+            let c = Activated { server: true, ..fact(&emu, emu.activate(Source::Server(&r), clsid)) };
+            match classes.iter_mut().find(|x| x.clsid == c.clsid) {
+                Some(x) if x.objects.is_empty() => *x = c,
+                Some(_) => {}
+                None => classes.push(c),
+            }
+        }
+    }
     if t.elapsed().as_secs() > 5 {
         eprintln!("  {}: {} classes, {:.0?}", f.path, classes.len(), t.elapsed());
     }
@@ -196,13 +216,18 @@ pub fn show(bins: &Binaries, corpus: &Path, trace: Option<&str>) -> Result<()> {
             let mut emu = Emu::new(img, pubs.unwrap_or(&none));
             let loaded = emu.load();
             emu.trace = true;
-            emu.activate(img.export("DllGetClassObject")?, &loaded, clsid);
+            if let Some(f) = img.export("DllGetClassObject") {
+                emu.activate(Source::Dll(f, &loaded), clsid);
+            }
+            if let Some(r) = emu.registers().then(|| emu.registrations(&loaded)).and_then(|mut r| r.remove(&clsid)) {
+                emu.activate(Source::Server(&r), clsid);
+            }
             Some(())
         });
     }
     let registered = registered(corpus)?;
     let files = bins.scan(|f, img, pubs| read(f, img, pubs, &registered));
-    ensure!(!files.is_empty(), "none of these has a DllGetClassObject");
+    ensure!(!files.is_empty(), "none of these has class factories");
     println!("{}", serde_json::to_string_pretty(&files)?);
     Ok(())
 }
@@ -211,6 +236,7 @@ pub fn run(bins: &Binaries, corpus: &Path, out: &Path) -> Result<()> {
     let registered = registered(corpus)?;
     let files = bins.scan(|f, img, pubs| read(f, img, pubs, &registered));
     let cs = || files.iter().flat_map(|f| &f.classes);
-    eprintln!("{} DLLs, {} CLSIDs with a factory, {} with an object, {} IIDs answered", files.len(), cs().filter(|c| c.factory.is_some()).count(), cs().filter(|c| !c.objects.is_empty()).count(), cs().flat_map(|c| &c.query).map(|q| q.entries.len()).sum::<usize>());
+    eprintln!("{} files, {} CLSIDs with a factory, {} with an object, {} IIDs answered", files.len(), cs().filter(|c| c.factory.is_some()).count(), cs().filter(|c| !c.objects.is_empty()).count(), cs().flat_map(|c| &c.query).map(|q| q.entries.len()).sum::<usize>());
+    eprintln!("servers register {}, {} with an object", cs().filter(|c| c.server).count(), cs().filter(|c| c.server && !c.objects.is_empty()).count());
     commie_core::save(out, &ActivationFacts { files })
 }

@@ -312,7 +312,7 @@ mod tests {
     #[test]
     fn finds_the_class() {
         let mut files = vec![File { comp: "c", path: "p", classes: vec![class("Member", &[(0x30, 0)]), class("CFoo", &[(0x10, 0), (0x20, 8)]), class("CBar", &[])], vftables: None }];
-        let made = |clsid: &str, vftables, at| commie_facts::activation::Activated { clsid: clsid.into(), factory: None, objects: vec![Object { vftables, at }], query: Some(Query::default()), others: vec![], failures: vec![], runs: 1 };
+        let made = |clsid: &str, vftables, at| commie_facts::activation::Activated { clsid: clsid.into(), server: false, factory: None, objects: vec![Object { vftables, at }], query: Some(Query::default()), others: vec![], failures: vec![], runs: 1 };
         let facts = ActivationFacts {
             files: vec![ActivationFile {
                 comp: "c".into(),

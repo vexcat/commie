@@ -47,6 +47,12 @@ pub enum Model {
     /// Gives an object of another DLL: `CoCreateInstance(clsid, outer, context, iid, ppv)`,
     /// `CoCreateFreeThreadedMarshaler(outer, ppv)`. (The argument that says where.)
     Gives(u8),
+    /// `CoRegisterClassObject(clsid, factory, context, flags, cookie)`
+    Register,
+    /// Starts a thread: the arguments with its function and that one's argument.
+    Thread(u8, u8),
+    /// `StartServiceCtrlDispatcher({ name, main }[])`
+    Services,
     /// atl.dll's `AtlModuleInit(module, map, instance)`
     AtlInit,
     /// atl.dll's `AtlModuleGetClassObject(module, clsid, iid, ppv)`
@@ -69,6 +75,10 @@ pub(super) struct Live {
     pub nested: u32,
     /// Constructors and `CFoo_CreateInstance`s that were called, and for which object.
     pub makers: Vec<(u64, u64)>,
+    /// Functions that aren't helpers.
+    pub through: std::rc::Rc<FxHashSet<u64>>,
+    /// What was given to `CoRegisterClassObject`.
+    pub registered: Vec<([u8; 16], Registered)>,
 }
 
 fn symbol_model(names: &[String]) -> Option<Model> {
@@ -90,8 +100,15 @@ pub(super) fn import_model(n: &str) -> Option<Model> {
     if n.starts_with("??2@") || n.starts_with("??_U@") || n.contains("Alloc") && n.ends_with("APEAX_K@Z") {
         return Some(Model::Alloc { zero: false });
     }
+    let n = n.strip_prefix("__imp_load_").unwrap_or(n);
     let n = n.strip_prefix("_o_").unwrap_or(n);
     Some(match n {
+        "CoRegisterClassObject" => Model::Register,
+        "CreateThread" | "_beginthreadex" | "SHCreateThread" => if n == "SHCreateThread" { Model::Thread(1, 2) } else { Model::Thread(3, 4) },
+        "QueueUserWorkItem" | "TrySubmitThreadpoolCallback" => Model::Thread(1, 2),
+        "StartServiceCtrlDispatcherW" | "StartServiceCtrlDispatcherA" => Model::Services,
+        // The message loop is over at once.
+        "GetMessageW" | "GetMessageA" => Model::Is(0),
         "malloc" | "_malloc_base" | "CoTaskMemAlloc" | "HeapAlloc" | "RtlAllocateHeap" | "LocalAlloc" | "GlobalAlloc" | "SHAlloc" | "VirtualAlloc" => Model::Alloc { zero: !n.contains("alloc") && n != "CoTaskMemAlloc" && n != "SHAlloc" },
         "NdrDllGetClassObject" => Model::Proxies,
         "CoCreateInstance" => Model::Gives(5),
@@ -150,8 +167,23 @@ pub struct Activations {
     pub runs: usize,
 }
 
+/// A class object of a server, with everything in memory when it was registered.
 #[derive(Clone)]
-struct Memory {
+pub struct Registered {
+    pub(super) memory: Memory,
+    pub(super) pointer: u64,
+}
+
+/// Where a class factory comes from.
+#[derive(Clone, Copy)]
+pub enum Source<'x> {
+    /// `DllGetClassObject`, in a DLL that is loaded.
+    Dll(u64, &'x Loaded),
+    Server(&'x Registered),
+}
+
+#[derive(Clone)]
+pub(super) struct Memory {
     cells: FxHashMap<u64, ([u8; 8], [u8; 8])>,
     origins: Vec<(u64, String)>,
     known: FxHashMap<u64, u64>,
@@ -159,7 +191,7 @@ struct Memory {
 
 /// Memory once the DLL is loaded.
 pub struct Loaded {
-    memory: Memory,
+    pub(super) memory: Memory,
     pub trouble: Vec<String>,
 }
 
@@ -206,6 +238,8 @@ impl<'i, 'a> Emu<'i, 'a> {
         // (The entry point, if it isn't the usual one that only calls the CRT and `DllMain`.)
         let start = (self.img.entry != 0).then_some(self.img.base + self.img.entry);
         let usual = start.is_none_or(|f| self.names(f).iter().any(|n| n.contains("DllMainCRTStartup")));
+        // (An EXE's runs all of it: `registrations`.)
+        let start = start.filter(|_| self.img.dll);
         let main = sym("DllMain").or_else(|| sym("?DllMain@@YAHPEAUHINSTANCE__@@KPEAX@Z")).filter(|_| usual).or(start);
         if let Some(f) = main {
             if let Err(e) = r.alone(f, [self.img.base, 1, 0, 0]) {
@@ -247,10 +281,10 @@ impl<'i, 'a> Emu<'i, 'a> {
         out.gaps = s.gaps;
         // Some have a factory for whatever they are asked. What they compare a CLSID with
         // before says nothing then.
-        let any = self.activate(entry, loaded, FILL);
+        let any = self.activate(Source::Dll(entry, loaded), FILL);
         out.any = any.made.first().filter(|_| any.factory.is_some()).cloned();
         for clsid in found {
-            let a = self.activate(entry, loaded, clsid);
+            let a = self.activate(Source::Dll(entry, loaded), clsid);
             out.runs += a.runs;
             let known = a.factory.is_some() && (any.factory.is_none() || (a.factory, a.made.first()) != (any.factory, any.made.first()));
             if known || also.contains(&clsid) {
@@ -260,7 +294,7 @@ impl<'i, 'a> Emu<'i, 'a> {
         out
     }
 
-    pub fn activate(&self, entry: u64, loaded: &Loaded, clsid: [u8; 16]) -> Activation {
+    pub fn activate(&self, source: Source, clsid: [u8; 16]) -> Activation {
         let mut s = Search::default();
         let pin = Pin { mask: 0xffff, v: clsid };
         s.push(pin, &[], 1);
@@ -271,8 +305,11 @@ impl<'i, 'a> Emu<'i, 'a> {
             }
             out.runs += 1;
             let mut r = self.blank(&mut s, &item, Some(Live::default()));
-            r.adopt(&loaded.memory);
-            let (factory, made) = r.activate(entry);
+            r.adopt(match source {
+                Source::Dll(_, l) => &l.memory,
+                Source::Server(s) => &s.memory,
+            });
+            let (factory, made) = r.activate(source);
             out.factory = out.factory.or(factory);
             if let (true, Made::Object { at, .. }) = (out.instance.is_none() && !out.made.iter().any(|m| matches!(m, Made::Object { .. })), &made) {
                 out.instance = Some(r.instance(*at));
@@ -292,7 +329,7 @@ impl<'i, 'a> Emu<'i, 'a> {
 }
 
 impl Run<'_, '_, '_> {
-    fn memory(&self) -> Memory {
+    pub(super) fn memory(&self) -> Memory {
         Memory { cells: self.mem.clone(), origins: self.origins.clone(), known: self.known.clone() }
     }
 
@@ -332,7 +369,7 @@ impl Run<'_, '_, '_> {
         }
     }
 
-    fn adopt(&mut self, l: &Memory) {
+    pub(super) fn adopt(&mut self, l: &Memory) {
         self.mem.clone_from(&l.cells);
         self.origins.clone_from(&l.origins);
         self.known.clone_from(&l.known);
@@ -343,7 +380,7 @@ impl Run<'_, '_, '_> {
     }
 
     /// Call `f`, going on after helpers that fail.
-    fn call(&mut self, f: u64, args: [u64; 4]) -> Stop {
+    pub(super) fn call(&mut self, f: u64, args: [u64; 4]) -> Stop {
         self.r[4] = Val::k(STACK - 0x100);
         self.push(Val::k(RET));
         for (r, a) in [1, 2, 8, 9].into_iter().zip(args) {
@@ -419,6 +456,13 @@ impl Run<'_, '_, '_> {
             Stop::Died => Err("died".into()),
             Stop::Gap(g) => Err(g),
         }
+    }
+
+    /// `(?, f, argument)`: call that.
+    pub(super) fn call_back(&mut self) {
+        let _ = self.alone(self.r[2].v, [self.r[8].v, 0, 0, 0]);
+        self.clobber_regs();
+        self.r[0] = Val::t(0, OPQ, 8);
     }
 
     /// What a modelled QueryInterface does with its answer. (Else the creator's `Release` would
@@ -506,6 +550,41 @@ impl Run<'_, '_, '_> {
                 1
             }
             Model::Proxies => 0x8004_0111,
+            Model::Register => {
+                let (clsid, p) = (self.load_bytes(self.r[1].v, 16), self.r[2].v);
+                let table = self.load(p, 8).v;
+                if mix(&clsid.1) < OPQ && clsid.0 != [0; 16] && self.e.img.inside(table) {
+                    let memory = self.memory();
+                    let l = self.live.as_mut().unwrap();
+                    if l.registered.len() < 1000 {
+                        l.registered.push((clsid.0, Registered { memory, pointer: p }));
+                    }
+                }
+                let cookie = self.load(self.r[4].v + 0x20, 8).v;
+                self.store(cookie, Val::k(1), 4);
+                0
+            }
+            Model::Thread(f, arg) => {
+                let sp = self.r[4].v;
+                let mut at = |k: u8| if k <= 4 { self.r[[1, 2, 8, 9][k as usize - 1]].v } else { self.load(sp + 8 * (k as u64 - 1), 8).v };
+                let (f, arg) = (at(f), at(arg));
+                // (Those that objects start are of no interest, and may finish the object off.)
+                if self.e.is_code(f) && !self.live.as_ref().unwrap().through.is_empty() {
+                    let _ = self.alone(f, [arg, 0, 0, 0]);
+                }
+                self.made_up(0, what)
+            }
+            Model::Services => {
+                let table = self.r[1].v;
+                for k in 0..16 {
+                    let f = self.load(table + 16 * k + 8, 8).v;
+                    if !self.e.is_code(f) {
+                        break;
+                    }
+                    let _ = self.alone(f, [0; 4]);
+                }
+                1
+            }
             Model::Gives(arg) => {
                 let to = if arg == 2 { self.r[2].v } else { self.load(self.r[4].v + 0x20, 8).v };
                 let v = self.made_up(0, &format!("{what}()"));
@@ -571,12 +650,28 @@ impl Run<'_, '_, '_> {
         (origin(origin(a)?)? == TEB + 0x58).then_some(0x8000_0000_8000_0000)
     }
 
-    /// `DllGetClassObject`, then the factory's `CreateInstance`: the factory's vftable, and what
-    /// came of it.
-    fn activate(&mut self, entry: u64) -> (Option<u64>, Made) {
+    /// Get the class factory, then call its `CreateInstance`: the factory's vftable, and what came
+    /// of it.
+    fn activate(&mut self, source: Source) -> (Option<u64>, Made) {
         let none = |s: String| Made::Nothing(s);
         let clsid = self.pin.v;
         self.store_bytes(IIDP, &clsid, &[0; 16]);
+        let entry = match source {
+            Source::Dll(f, _) => f,
+            Source::Server(s) => {
+                // What COM does with it first.
+                let table = self.load(s.pointer, 8).v;
+                let query = self.load(table, 8).v;
+                let stop = self.call(query, [s.pointer, RIID, PPV, 0]);
+                let p = self.load(PPV, 8);
+                if !matches!(stop, Stop::Returned) || p.v == 0 || self.failed() {
+                    // Not a factory: the object itself is what clients get.
+                    self.store(PPV, Val::k(s.pointer), 8);
+                    return (None, self.made());
+                }
+                return self.create(p);
+            }
+        };
         match self.call(entry, [IIDP, RIID, PPV, 0]) {
             Stop::Returned => {}
             Stop::Died => return (None, none("DllGetClassObject dies".into())),
@@ -586,6 +681,12 @@ impl Run<'_, '_, '_> {
         if p.v == 0 || self.failed() {
             return (None, none("no factory".into()));
         }
+        self.create(p)
+    }
+
+    /// The factory's `CreateInstance`.
+    fn create(&mut self, p: Val) -> (Option<u64>, Made) {
+        let none = |s: String| Made::Nothing(s);
         let table = self.load(p.v, 8);
         if !self.e.img.inside(table.v) {
             return (None, none(format!("factory is {}", self.describe(p.v))));
@@ -606,9 +707,15 @@ impl Run<'_, '_, '_> {
             let hr = self.r[0];
             return (factory, none(if mix(&hr.s[..4]) == 0 { format!("CreateInstance returns {:#x}", hr.v as u32) } else { "CreateInstance fails".into() }));
         }
+        (factory, self.made())
+    }
+
+    /// The object at `PPV`.
+    fn made(&mut self) -> Made {
+        let o = self.load(PPV, 8);
         let table = self.load(o.v, 8);
         if !self.e.img.inside(table.v) {
-            return (factory, Made::Other(self.describe(o.v)));
+            return Made::Other(self.describe(o.v));
         }
         // The vftables around it: in the same allocation, or a static object's own.
         let start = if self.e.img.inside(o.v) { o.v } else { o.v & !0xfffff };
@@ -623,7 +730,7 @@ impl Run<'_, '_, '_> {
             vftables.push(((o.v - start) as i64, table.v));
         }
         vftables.sort();
-        (factory, Made::Object { vftables, at: (o.v - start) as i64 })
+        Made::Object { vftables, at: (o.v - start) as i64 }
     }
 
     fn failed(&self) -> bool {

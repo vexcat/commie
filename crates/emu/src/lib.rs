@@ -25,6 +25,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub mod activate;
+pub mod server;
 
 pub const THIS: u64 = 0x1000_0000_0000;
 const IIDP: u64 = 0x2000_0000_0000;
@@ -1272,6 +1273,11 @@ impl Run<'_, '_, '_> {
                 let who = self.describe(self.r[1].v);
                 return self.forward(who).map(|_| None);
             }
+            Some((24, _)) if self.live.is_some() && self.e.is_func(self.r[2].v) => {
+                // `IContextCallback::ContextCallback(f, argument, ...)`
+                self.call_back();
+                return Ok(None);
+            }
             Some((8 | 16, _)) => {
                 // AddRef/Release: nothing but `this`.
                 self.clobber_regs();
@@ -1530,7 +1536,7 @@ impl Run<'_, '_, '_> {
                     let t = if i.flow_control() == FlowControl::Call { Val::k(i.near_branch_target()) } else { self.get(&i, 0) };
                     match self.enter(t) {
                         Ok(Some(a)) => {
-                            if self.helper.is_none() && !self.sees_query() {
+                            if self.helper.is_none() && !self.sees_query() && !self.live.as_ref().is_some_and(|l| l.through.contains(&a)) {
                                 if self.e.hopeless.borrow().contains(&a) {
                                     let n = self.e.names(a).first().map(|n| n.split('@').next().unwrap_or(n).trim_start_matches('?').to_string()).unwrap_or_default();
                                     self.clobber(&format!("{n}()"));

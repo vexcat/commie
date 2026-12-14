@@ -69,10 +69,13 @@ pub struct Image<'a> {
     end: u64,
     /// Where the loader starts it; 0 if it has no entry point.
     pub entry: u64,
+    pub dll: bool,
     pub secs: Vec<Sec<'a>>,
     /// Import thunk / IAT slot VA -> imported function name.
     pub iat: HashMap<u64, String>,
     exports: HashMap<u64, String>,
+    /// Where functions start, as the exception directory says (in pieces, if they are split).
+    pub unwind: Vec<u32>,
     pubs: Option<&'a Publics>,
 }
 
@@ -97,7 +100,7 @@ impl<'a> Image<'a> {
                 write: s.characteristics.get(LE).0 & 0x8000_0000 != 0,
             });
         }
-        let mut img = Image { base, end: base + size, entry: nt.optional_header().address_of_entry_point.get(LE) as u64, secs, iat: HashMap::new(), exports: HashMap::new(), pubs };
+        let mut img = Image { base, end: base + size, entry: nt.optional_header().address_of_entry_point.get(LE) as u64, dll: nt.file_header().characteristics.get(LE).0 & 0x2000 != 0, secs, iat: HashMap::new(), exports: HashMap::new(), unwind: vec![], pubs };
         if let Ok(Some(t)) = pe.import_table() {
             if let Ok(mut ds) = t.descriptors() {
                 while let Ok(Some(d)) = ds.next() {
@@ -151,13 +154,19 @@ impl<'a> Image<'a> {
                 }
             }
         }
+        if let Some(d) = pe.data_directory(object::pe::IMAGE_DIRECTORY_ENTRY_EXCEPTION) {
+            let (at, size) = d.address_range();
+            let all = img.bytes(base + at as u64, size as usize).unwrap_or(&[]);
+            // { begin, end, unwind info }
+            img.unwind = all.chunks_exact(12).map(|f| u32::from_le_bytes(f[..4].try_into().unwrap())).filter(|&f| f != 0).collect();
+        }
         Some(img)
     }
 
     /// An image of one code section followed by read-only data (for tests).
     pub fn synthetic(base: u64, code: &'a [u8], data: &'a [u8]) -> Self {
         let sec = |va, data: &'a [u8], exec| Sec { va, vsize: 0x1000, data, exec, write: false };
-        Image { base, end: base + 0x2000, entry: 0, secs: vec![sec(base, code, true), sec(base + 0x1000, data, false)], iat: HashMap::new(), exports: HashMap::new(), pubs: None }
+        Image { base, end: base + 0x2000, entry: 0, dll: true, secs: vec![sec(base, code, true), sec(base + 0x1000, data, false)], iat: HashMap::new(), exports: HashMap::new(), unwind: vec![], pubs: None }
     }
 
     /// Address of an exported function.
