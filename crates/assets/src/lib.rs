@@ -1,7 +1,8 @@
 //! Windows and SDK files: getting them, and opening them.
 //!
 //! * [`sdk`]: the Windows SDK, CRT and ATL through `xwin`, plus the packages of the same
-//!   Visual Studio manifest that it doesn't unpack (WinRT metadata, .NET Framework SDK);
+//!   Visual Studio manifest that it doesn't unpack (WinRT metadata, .NET Framework SDK), and
+//!   the Windows Driver Kit's headers;
 //! * [`windows`]: a Windows build's components out of its installation media;
 //! * [`symbols`]: the public symbols of its binaries;
 //! * [`image`]: a binary, opened. [`Binaries`] runs a strategy over all of them.

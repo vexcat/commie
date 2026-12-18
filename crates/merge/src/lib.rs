@@ -42,6 +42,8 @@ use std::time::Instant;
 
 struct Facts {
     headers: facts::headers::HeaderFacts,
+    /// The WDK's kernel-mode headers.
+    kernel_headers: facts::headers::HeaderFacts,
     winmd: facts::winmd::WinmdFacts,
     typelibs: facts::typelib::TypelibFacts,
     components: facts::components::ComponentFacts,
@@ -90,6 +92,7 @@ impl Facts {
                 activation: read(dir, facts::activation::FILE)?,
                 symbols: read(dir, facts::guidsymbols::FILE)?,
                 headers: headers.join().unwrap()?,
+                kernel_headers: read(dir, facts::headers::KERNEL_FILE)?,
                 registry: registry.join().unwrap()?,
                 queries: queries.join().unwrap()?,
                 vftables: vftables.join().unwrap()?,
@@ -377,6 +380,7 @@ fn merge(facts: &Facts, clock: &mut Clock) -> Catalog {
 
     // What is declared.
     declared::headers(&facts.headers, &facts.symbols, &mut items);
+    declared::headers(&facts.kernel_headers, &facts.symbols, &mut items);
     declared::metadata(&facts.winmd, &facts.headers.sdk_version, &mut items);
     let mut uses: HashMap<(&str, String), u32> = HashMap::new();
     for (s, g) in facts.symbols.files.iter().flat_map(|f| &f.symbols) {
@@ -408,6 +412,7 @@ fn merge(facts: &Facts, clock: &mut Clock) -> Catalog {
         }
     }
     declared::constants(&facts.headers, &mut items);
+    declared::constants(&facts.kernel_headers, &mut items);
     clock.lap("registrations and proxies");
 
     // What its classes implement.
@@ -464,13 +469,17 @@ fn merge(facts: &Facts, clock: &mut Clock) -> Catalog {
         }
     }
     // Names their own symbols get wrong, or that would pass for another interface's.
+    // (Over the header's own name, too: punknown.h calls it IUnknown.)
     for &(g, name, note) in MANUAL {
         if let Some(i) = items.interface(g) {
             let e = &mut items.all[i];
-            e.propose(name, rank::DECLARED);
-            if e.name == name {
-                e.name_from = Some(NameEvidence { rule: "manual".into(), votes: 1, of: 1, note: Some(note.into()) });
+            if e.name != name {
+                let old = std::mem::replace(&mut e.name, name.into());
+                e.aliases.retain(|a| a != name);
+                e.alias(&old);
             }
+            e.name_rank = rank::DECLARED;
+            e.name_from = Some(NameEvidence { rule: "manual".into(), votes: 1, of: 1, note: Some(note.into()) });
         }
     }
     // Type libraries' names aren't always those that binaries use (`Recordset` / `IDAORecordsetW`).

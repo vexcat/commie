@@ -1,4 +1,4 @@
-//! SDK headers as compiled: vtable types, `__declspec(uuid)` records and GUID constants.
+//! SDK and WDK headers as compiled: vtable types, `__declspec(uuid)` records and GUID constants.
 //!
 //! Each type appears once, as its defining header declares it. Types are as CodeView has
 //! them: typedefs resolved (except HRESULT), no parameter names.
@@ -10,10 +10,19 @@ pub use compile::{Cfg, run};
 use serde::{Deserialize, Serialize};
 
 pub const FILE: &str = "headers.json";
+/// The WDK's kernel-mode headers: apart, because they declare their own `IUnknown` and
+/// `IID_IUnknown` (`km/punknown.h`), which are another interface of the same names.
+pub const KERNEL_FILE: &str = "kernel-headers.json";
 
 #[derive(Serialize, Deserialize, Default)]
 pub struct HeaderFacts {
     pub sdk_version: String,
+    /// The WDK package's, if its headers were compiled too (`wdk/...`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wdk_version: Option<String>,
+    /// Kernel mode: the WDK's `km/` and `shared/`.
+    #[serde(default)]
+    pub kernel: bool,
     pub types: Vec<VType>,
     /// Every `__declspec(uuid)` record; a name may appear with several GUIDs.
     pub uuids: Vec<UuidOf>,

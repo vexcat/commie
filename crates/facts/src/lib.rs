@@ -8,7 +8,7 @@
 //!
 //! | Strategy | Reads | Finds |
 //! |---|---|---|
-//! | [`headers`] | SDK headers, compiled | vtables with C++ types, uuids, GUID constants |
+//! | [`headers`] | SDK and WDK headers, compiled (also in kernel mode) | vtables with C++ types, uuids, GUID constants |
 //! | [`winmd`] | WinRT metadata | interfaces, delegates, runtime classes |
 //! | [`typelib`] | type libraries | interfaces, coclasses, enums, ... with names and help |
 //! | [`components`] | component manifests | what ships a file or key, in which feature |

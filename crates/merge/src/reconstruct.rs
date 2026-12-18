@@ -14,7 +14,7 @@
 //! [`calibrate`] runs the same inference on interfaces that headers declare, and compares.
 use crate::catalog::{Extent, Interface, Method, Named, Param, Ref, Shape, Typed};
 use crate::classes::{Entry, File, Slots, slots, vftable_target};
-use commie_core::guid::{IDISPATCH, IINSPECTABLE, IUNKNOWN};
+use commie_core::guid::{IDISPATCH, IINSPECTABLE, IUNKNOWN, IUNKNOWN_KM};
 use commie_core::symbol::{is_deleting_dtor, method_of, signature};
 use crate::spelling::implementation_type;
 use commie_facts::proxy::{PIface, PParam, ProxyFacts};
@@ -56,6 +56,8 @@ pub struct Pairing<'a> {
     alone: bool,
     /// The other interfaces there.
     with: Vec<&'a str>,
+    /// The class answers PortCls's IUnknown.
+    kernel: bool,
 }
 
 /// Vftables by the interface they implement. `len`: known vtable lengths.
@@ -68,6 +70,7 @@ pub fn pairings<'a>(files: &'a [File<'a>], len: &HashMap<String, usize>, named: 
             let mut out: BTreeMap<(&'a str, u32), Pairing<'a>> = BTreeMap::new();
             for c in &f.classes {
                 let own: Vec<(&'a str, u64)> = c.entries.iter().filter_map(Entry::own).collect();
+                let kernel = own.iter().any(|x| x.0 == IUNKNOWN_KM);
                 // What doesn't fit its vftable makes the class's other offsets doubtful.
                 let unfit: HashSet<&str> =
                     own.iter().filter(|(g, o)| matches!((len.get(*g), c.vftable_at(*o, &[])), (Some(l), Some(v)) if v.slots.len() < *l)).map(|x| x.0).collect();
@@ -78,7 +81,12 @@ pub fn pairings<'a>(files: &'a [File<'a>], len: &HashMap<String, usize>, named: 
                     let Some(v) = c.vftable_at(o, &[]).filter(|v| is_query(&v.slots)) else { continue };
                     let with: Vec<&str> = own.iter().filter(|x| x.1 == o && x.0 != g).map(|x| x.0).collect();
                     let alone = o > 0 && with.is_empty();
-                    out.entry((g, v.rva)).and_modify(|p| p.alone |= alone).or_insert_with(|| Pairing { slots: v.slots.clone(), alone, with });
+                    out.entry((g, v.rva))
+                        .and_modify(|p| {
+                            p.alone |= alone;
+                            p.kernel |= kernel;
+                        })
+                        .or_insert_with(|| Pairing { slots: v.slots.clone(), alone, with, kernel });
                 }
             }
             // Vftables whose symbol names an interface, if the name means one IID here.
@@ -101,7 +109,7 @@ pub fn pairings<'a>(files: &'a [File<'a>], len: &HashMap<String, usize>, named: 
                 let s = slots(&vf.functions, &v.slots, scope);
                 let is = |k: usize, n: &str| s.get(k).copied().flatten().and_then(method_of).is_some_and(|m| m.0 == n);
                 if is(0, "QueryInterface") && is(1, "AddRef") && is(2, "Release") {
-                    out.insert((g, v.rva), Pairing { slots: s, alone: false, with: vec![] });
+                    out.insert((g, v.rva), Pairing { slots: s, alone: false, with: vec![], kernel: false });
                 }
             }
             out
@@ -177,9 +185,15 @@ pub fn infer(iid: &str, proxy: Option<&Proxied>, pairs: &[Pairing], known: &Know
             && methods.iter().enumerate().all(|(i, m)| names(3 + i).all(|x| x == *m))
             && methods.iter().enumerate().filter(|(i, _)| names(3 + i).next().is_some()).count() >= least
     };
+    // Else IUnknown: PortCls's, if most classes answer that one.
+    let kernel = pairs.iter().filter(|v| v.kernel).count() * 2 > pairs.len();
     let mut base = match delegated {
         Some(d) if shared.is_none_or(|s| len(d).is_none_or(|l| l >= s.0)) => d,
-        _ => shared.max(prefix).map(|x| x.2).or_else(|| known.registered_base.get(iid).map(String::as_str).filter(|g| len(g).is_some_and(|l| l < n))).unwrap_or(IUNKNOWN),
+        _ => shared
+            .max(prefix)
+            .map(|x| x.2)
+            .or_else(|| known.registered_base.get(iid).map(String::as_str).filter(|g| len(g).is_some_and(|l| l < n)))
+            .unwrap_or(if kernel { IUNKNOWN_KM } else { IUNKNOWN }),
     };
     // IInspectable and IDispatch are often answered elsewhere in the object, and their methods
     // folded: known by those that are left. All WinRT interfaces derive from the former.
@@ -350,7 +364,7 @@ mod tests {
     fn vft<'a>(methods: &[&'a str], alone: bool, with: &[&'a str]) -> Pairing<'a> {
         let mut slots: Slots = vec![Some("?QueryInterface@C@@UEAAJAEBU_GUID@@PEAPEAX@Z"), Some("?AddRef@C@@UEAAKXZ"), Some("?Release@C@@UEAAKXZ")];
         slots.extend(methods.iter().map(|m| Some(*m)));
-        Pairing { slots, alone, with: with.to_vec() }
+        Pairing { slots, alone, with: with.to_vec(), kernel: false }
     }
 
     #[test]

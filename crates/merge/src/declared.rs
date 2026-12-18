@@ -49,9 +49,18 @@ fn iid_constant(sym: &str) -> Option<&str> {
     plain.strip_prefix("IID_").or_else(|| plain.strip_prefix("DIID_")).filter(|n| !n.is_empty())
 }
 
-/// `symbols`: the binaries' GUID symbols, for IIDs whose values no header has.
+/// What a header was part of: `sdk:` or `wdk:` and the kit's version.
+fn kit(facts: &HeaderFacts, file: &str) -> String {
+    match &facts.wdk_version {
+        Some(v) if facts.kernel || file.starts_with("wdk/") => format!("wdk:{v}"),
+        _ => format!("sdk:{}", facts.sdk_version),
+    }
+}
+
+/// `symbols`: the binaries' GUID symbols, for IIDs whose values no header has. Names refer to
+/// what the same document declares: the SDK's and the WDK's kernel-mode headers are two, each
+/// with an `IUnknown` of its own.
 pub fn headers(facts: &HeaderFacts, symbols: &GuidSymbolFacts, items: &mut Items) {
-    let source = format!("sdk:{}", facts.sdk_version);
     let types = Types {
         by_key: facts.types.iter().map(|t| (t.key(), t)).collect(),
         by_name: facts.types.iter().rev().map(|t| (t.name.as_str(), t)).collect(),
@@ -78,7 +87,7 @@ pub fn headers(facts: &HeaderFacts, symbols: &GuidSymbolFacts, items: &mut Items
             e.name = name;
             e.alias(&t.name);
         }
-        e.source(&source);
+        e.source(&kit(facts, &t.file));
         e.headers.push((t.file.clone(), t.line));
         // Helper bases are folded into the instance.
         let helpers: Vec<&VType> = chain[1..].iter().copied().take_while(|b| is_helper(&b.name)).collect();
@@ -112,8 +121,9 @@ pub fn headers(facts: &HeaderFacts, symbols: &GuidSymbolFacts, items: &mut Items
     // Interfaces declared without a uuid (cor.h's IMetaDataImport, ...) get their IID from a
     // same-named IID_ constant, unless the interface with that IID already has the name
     // (dsound.h redeclares strmif.h's IReferenceClock without one).
-    let by_name: HashMap<String, usize> =
-        items.all.iter().enumerate().filter(|(_, e)| matches!(e.kind(), Kind::Interface | Kind::VClass)).map(|(i, e)| (e.name.clone(), i)).collect();
+    let mut ours: Vec<usize> = index.values().copied().collect();
+    ours.sort();
+    let by_name: HashMap<String, usize> = ours.iter().map(|&i| (items.all[i].name.clone(), i)).collect();
     // `extern "C"` takes constants out of the namespace that the interface is in (prnasntp.h).
     let mut inside: HashMap<&str, Vec<&String>> = HashMap::new();
     for n in by_name.keys() {
@@ -159,6 +169,7 @@ pub fn headers(facts: &HeaderFacts, symbols: &GuidSymbolFacts, items: &mut Items
     }
 
     // uuid'd records without a vtable.
+    let source = kit(facts, "");
     let vtypes: HashSet<(&str, Option<&str>)> = facts.types.iter().map(|t| (t.name.as_str(), t.guid.as_deref())).collect();
     for u in &facts.uuids {
         // Templates that merely inherit a uuid (WRL's AggregateType<Class, IFoo>) are nothing.
@@ -326,7 +337,7 @@ pub fn unite(items: &mut Items, weight: impl Fn(&str, &str) -> u32) {
 
 /// GUID constants: another name for an item with the GUID, else items of their own.
 pub fn constants(facts: &HeaderFacts, items: &mut Items) {
-    let source = format!("sdk:{}", facts.sdk_version);
+    let source = kit(facts, "");
     for GuidSym { name, guid, kind, pid, .. } in &facts.guids {
         if kind == "guid" {
             let bare = name.split_once('_').map(|(_, r)| r).unwrap_or("");

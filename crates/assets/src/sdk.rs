@@ -1,7 +1,8 @@
 //! The Windows SDK: headers and libraries through `xwin`, and the packages of the same
-//! Visual Studio manifest that it doesn't unpack (WinRT metadata, .NET Framework SDK).
+//! Visual Studio manifest that it doesn't unpack (WinRT metadata, .NET Framework SDK); the
+//! Windows Driver Kit's headers from NuGet.
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -144,6 +145,145 @@ pub fn fetch_netfx(cache: &Path, out: &Path) -> Result<()> {
     }
     eprintln!("{n} files");
     lowercase_links(out)
+}
+
+const WDK_PACKAGE: &str = "microsoft.windows.wdk.x64";
+
+fn get(url: &str) -> Result<Vec<u8>> {
+    let mut body = Vec::new();
+    ureq::get(url).call().with_context(|| format!("GET {url}"))?.into_body().into_reader().read_to_end(&mut body)?;
+    Ok(body)
+}
+
+fn get_json(url: &str) -> Result<serde_json::Value> {
+    Ok(serde_json::from_slice(&get(url)?)?)
+}
+
+/// The Windows Driver Kit's headers (`km/`, `um/`, `shared/`, `wdf/`), from the NuGet package
+/// `Microsoft.Windows.WDK.x64`: its newest release for the SDK version in `sysroot`. Into
+/// `out/Include`, with the package version in `out/version`.
+pub fn fetch_wdk(cache: &Path, sysroot: &Path, out: &Path) -> Result<()> {
+    let sdk = fs::read_dir(sysroot.join("sdk/include"))
+        .context("no SDK: run `commie assets sdk` without --extras-only first")?
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.starts_with("10.") && n.split('.').count() >= 3)
+        .max()
+        .ok_or_else(|| anyhow!("no SDK version under {}", sysroot.display()))?;
+    // 10.0.28000.0 -> 10.0.28000.
+    let sdk: String = sdk.split('.').take(3).collect::<Vec<_>>().join(".");
+    let index = get_json(&format!("https://api.nuget.org/v3-flatcontainer/{WDK_PACKAGE}/index.json"))?;
+    let num = |v: &str| -> Option<Vec<u32>> { v.split('.').map(|x| x.parse().ok()).collect() };
+    let version = index["versions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        // (Prereleases have a suffix, `10.0.28000.1-rtm`.)
+        .filter(|v| v.strip_prefix(&sdk).is_some_and(|r| r.starts_with('.')) && num(v).is_some())
+        .max_by_key(|v| num(v))
+        .ok_or_else(|| anyhow!("no {WDK_PACKAGE} release for SDK {sdk}"))?
+        .to_string();
+    eprintln!("using {WDK_PACKAGE} {version}");
+    let reg = get_json(&format!("https://api.nuget.org/v3/registration5-semver1/{WDK_PACKAGE}/{version}.json"))?;
+    let entry = get_json(reg["catalogEntry"].as_str().ok_or_else(|| anyhow!("no catalogEntry"))?)?;
+    ensure!(entry["packageHashAlgorithm"] == "SHA512", "unexpected hash algorithm");
+    use base64::Engine;
+    let want = base64::engine::general_purpose::STANDARD.decode(entry["packageHash"].as_str().unwrap_or(""))?;
+    let nupkg = cache.join("dl/wdk").join(format!("{WDK_PACKAGE}.{version}.nupkg"));
+    let fresh = |p: &Path| -> Result<bool> { Ok(p.exists() && sha2::Sha512::digest(fs::read(p)?).as_slice() == want) };
+    if !fresh(&nupkg)? {
+        eprintln!("download {} (~110 MB)", nupkg.file_name().unwrap().to_string_lossy());
+        fs::create_dir_all(nupkg.parent().unwrap())?;
+        fs::write(&nupkg, get(reg["packageContent"].as_str().ok_or_else(|| anyhow!("no packageContent"))?)?)?;
+        ensure!(fresh(&nupkg)?, "sha512 mismatch for {}", nupkg.display());
+    }
+    let inc = out.join("Include");
+    if inc.exists() {
+        fs::remove_dir_all(&inc)?;
+    }
+    let mut zip = zip::ZipArchive::new(fs::File::open(&nupkg)?)?;
+    let mut n = 0;
+    for i in 0..zip.len() {
+        let mut f = zip.by_index(i)?;
+        // (enclosed_name refuses paths that would leave `inc`.)
+        let Some(rel) = f.enclosed_name().and_then(|p| p.strip_prefix("c/Include").ok().map(Path::to_path_buf)) else { continue };
+        if f.is_dir() || rel.as_os_str().is_empty() {
+            continue;
+        }
+        let dest = inc.join(rel);
+        fs::create_dir_all(dest.parent().unwrap())?;
+        std::io::copy(&mut f, &mut fs::File::create(&dest)?)?;
+        n += 1;
+    }
+    fs::write(out.join("version"), &version)?;
+    eprintln!("{n} files");
+    lowercase_links(&inc)?;
+    include_links(&inc, &sysroot.join("sdk/include"))
+}
+
+/// Headers name files in whatever case (`<WinUsb.h>`, the SDK's is `winusb.h`): link each
+/// spelling a WDK header asks for, where nothing of that exact name exists, to the file next
+/// to it, else in the WDK, else in the SDK. The link goes next to the header asking.
+fn include_links(wdk: &Path, sdk: &Path) -> Result<()> {
+    fn walk(d: &Path, files: &mut Vec<PathBuf>) {
+        for e in fs::read_dir(d).into_iter().flatten().flatten() {
+            let p = e.path();
+            match e.file_type() {
+                Ok(t) if t.is_dir() => walk(&p, files),
+                Ok(t) if t.is_file() || t.is_symlink() => files.push(p),
+                _ => {}
+            }
+        }
+    }
+    let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+    walk(wdk, &mut ours);
+    walk(sdk, &mut theirs);
+    let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+    let exact: std::collections::HashSet<String> = ours.iter().chain(&theirs).map(|p| name(p)).collect();
+    let mut lower: HashMap<String, Vec<&PathBuf>> = HashMap::new();
+    for p in ours.iter().chain(&theirs) {
+        lower.entry(name(p).to_lowercase()).or_default().push(p);
+    }
+    let mut n = 0;
+    for h in ours.iter().filter(|p| has_ext(p, &["h", "hpp"]) && !fs::symlink_metadata(p).is_ok_and(|m| m.is_symlink())) {
+        let Ok(text) = fs::read(h) else { continue };
+        let dir = h.parent().unwrap();
+        for line in String::from_utf8_lossy(&text).lines() {
+            let Some(rest) = line.trim_start().strip_prefix('#').map(str::trim_start).and_then(|l| l.strip_prefix("include")) else { continue };
+            let rest = rest.trim_start();
+            let Some(close) = rest.strip_prefix('<').map(|_| '>').or(rest.strip_prefix('"').map(|_| '"')) else { continue };
+            let Some(want) = rest[1..].split(close).next().filter(|w| !w.contains(['/', '\\']) && !w.is_empty()) else { continue };
+            if exact.contains(want) {
+                continue;
+            }
+            let Some(cands) = lower.get(&want.to_lowercase()) else { continue };
+            let target = cands.iter().find(|c| c.parent() == Some(dir)).or(cands.first()).unwrap();
+            let link = dir.join(want);
+            if fs::symlink_metadata(&link).is_err() {
+                std::os::unix::fs::symlink(fs::canonicalize(target)?, &link)?;
+                n += 1;
+            }
+        }
+    }
+    eprintln!("{n} links for includes spelled in another case");
+    Ok(())
+}
+
+/// The WDK's include dir for one kit version (`Include/10.0.28000.0`, with `km/`, `um/`, ...),
+/// the package version, and `Include/wdf`; if fetched.
+pub struct Wdk {
+    pub include: PathBuf,
+    pub wdf: PathBuf,
+    pub version: String,
+}
+
+pub fn find_wdk(base: &Path) -> Option<Wdk> {
+    let version = fs::read_to_string(base.join("version")).ok()?.trim().to_string();
+    let inc = base.join("Include");
+    let mut vers: Vec<PathBuf> =
+        fs::read_dir(&inc).ok()?.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.join("km").is_dir()).collect();
+    vers.sort();
+    Some(Wdk { include: vers.pop()?, wdf: inc.join("wdf"), version })
 }
 
 /// Windows includes are case-insensitive (cor.h includes "corerror.h", the file is

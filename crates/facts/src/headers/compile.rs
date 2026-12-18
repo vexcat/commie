@@ -33,6 +33,11 @@ pub struct Cfg {
     pub pch: bool,
     /// Compile the WinRT namespace headers as one batch.
     pub batch: bool,
+    /// The Windows Driver Kit's headers: its `um/` and UMDF 1 in user mode, `km/` and `shared/`
+    /// in kernel mode.
+    pub wdk: Option<commie_assets::sdk::Wdk>,
+    /// Compile the WDK's kernel-mode headers (`wdk/km`, `wdk/shared`) instead of the user-mode ones.
+    pub kernel: bool,
 }
 
 /// Accumulated (count, nanoseconds) per phase label, for the timing report.
@@ -82,7 +87,7 @@ struct Root {
     only: &'static str,
 }
 
-fn roots(inc: &Path, sysroot: &Path, netfx: Option<&Path>) -> Vec<Root> {
+fn roots(inc: &Path, sysroot: &Path, netfx: Option<&Path>, wdk: Option<&Wdk>) -> Vec<Root> {
     let mut v: Vec<Root> = ["um", "shared", "winrt"].iter().map(|d| Root { prefix: d, dir: inc.join(d), only: "" }).collect();
     let crt = sysroot.join("crt/include");
     if crt.join("atlbase.h").exists() {
@@ -91,7 +96,35 @@ fn roots(inc: &Path, sysroot: &Path, netfx: Option<&Path>) -> Vec<Root> {
     if let Some(n) = netfx {
         v.push(Root { prefix: "netfx", dir: n.to_path_buf(), only: "" });
     }
+    if let Some(w) = wdk {
+        v.push(Root { prefix: "wdk/um", dir: w.um.clone(), only: "" });
+        v.extend(w.umdf.iter().map(|d| Root { prefix: "wdk/umdf", dir: d.clone(), only: "" }));
+    }
     v
+}
+
+/// The WDK's directories, canonical.
+struct Wdk {
+    km: PathBuf,
+    um: PathBuf,
+    shared: PathBuf,
+    /// UMDF 1 (`wudfddi.h`: COM interfaces), newest version. UMDF 2 is KMDF's C API.
+    umdf: Option<PathBuf>,
+}
+
+impl Wdk {
+    fn new(w: &commie_assets::sdk::Wdk) -> Result<Wdk> {
+        let inc = fs::canonicalize(&w.include)?;
+        let umdf = fs::read_dir(w.wdf.join("umdf"))
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter_map(|n| Some((n.strip_prefix("1.")?.parse::<u32>().ok()?, n)))
+            .max()
+            .map(|(_, n)| fs::canonicalize(w.wdf.join("umdf").join(n)))
+            .transpose()?;
+        Ok(Wdk { km: inc.join("km"), um: inc.join("um"), shared: inc.join("shared"), umdf })
+    }
 }
 
 fn list_headers(roots: &[Root]) -> Result<Vec<Header>> {
@@ -130,9 +163,10 @@ fn latest_ntddi(inc: &Path) -> Result<String> {
 }
 
 struct Ctx {
-    inc: PathBuf,
-    sysroot: PathBuf,
-    netfx: Option<PathBuf>,
+    /// Include directories, in order (`/imsvc`).
+    dirs: Vec<PathBuf>,
+    /// User or kernel mode.
+    flags: &'static [&'static str],
     stats: Stats,
     /// Prelude variants, tried in order until the header compiles.
     preludes: Vec<String>,
@@ -245,18 +279,13 @@ impl Ctx {
     }
 
     fn clang(&self) -> Command {
-        let r = &self.sysroot;
         let mut c = Command::new("clang-cl");
-        c.args(["--target=x86_64-pc-windows-msvc", "/nologo", "/Z7", "/EHsc", "/Zc:threadSafeInit-"])
+        c.args(["--target=x86_64-pc-windows-msvc", "/nologo", "/Z7", "/Zc:threadSafeInit-"])
+            .args(self.flags)
             .arg("/clang:-fpch-debuginfo")
             .args(["/clang:-fno-eliminate-unused-debug-types", "/clang:-fstandalone-debug", "/clang:-ferror-limit=0"])
             .args(["-Wno-everything", "-fdiagnostics-format=clang"])
-            .arg("/imsvc").arg(r.join("crt/include"))
-            .arg("/imsvc").arg(self.inc.join("ucrt"))
-            .arg("/imsvc").arg(self.inc.join("um"))
-            .arg("/imsvc").arg(self.inc.join("shared"))
-            .arg("/imsvc").arg(self.inc.join("winrt"))
-            .args(self.netfx.iter().flat_map(|n| [std::ffi::OsStr::new("/imsvc"), n.as_os_str()]));
+            .args(self.dirs.iter().flat_map(|d| [std::ffi::OsStr::new("/imsvc"), d.as_os_str()]));
         c
     }
 
@@ -450,7 +479,7 @@ fn build_plugin(dir: &Path) -> Result<PathBuf> {
 /// 2/3: the same with common prerequisites that many headers expect their includer to supply.
 /// 4/5: rich plus ATL (headers built on CComPtr / ATL_NO_VTABLE). 6: rich plus cor.h.
 fn preludes(ntddi: &str) -> Vec<String> {
-    let ver = format!("#define _WIN32_WINNT 0x0A00\n#define NTDDI_VERSION {ntddi}\n#define WINVER 0x0A00\n");
+    let ver = version(ntddi);
     // windows.h defines GetCurrentTime as a macro, which breaks the XAML ABI headers.
     let plain = "#include <windows.h>\n#undef GetCurrentTime\n";
     let atl = "#include <atlbase.h>\n#include <atlcom.h>\n";
@@ -474,18 +503,47 @@ fn preludes(ntddi: &str) -> Vec<String> {
     ]
 }
 
+fn version(ntddi: &str) -> String {
+    format!("#define _WIN32_WINNT 0x0A00\n#define NTDDI_VERSION {ntddi}\n#define WINVER 0x0A00\n")
+}
+
+/// Kernel mode, as a driver compiles: 0 and 1 with `ntddk.h`, with and without INITGUID; 2 and
+/// 3 with `ntifs.h` (file systems' and filters'), which must come first.
+fn kernel_preludes(ntddi: &str) -> Vec<String> {
+    let ver = format!("#define _AMD64_ 1\n{}", version(ntddi));
+    ["ntddk.h", "ntifs.h"]
+        .iter()
+        .flat_map(|h| [format!("#define INITGUID\n{ver}#include <{h}>\n"), format!("{ver}#include <{h}>\n")])
+        .collect()
+}
+
 pub fn run(cfg: &Cfg) -> Result<()> {
     let inc = fs::canonicalize(cfg.sysroot.join("sdk/include"))?;
     let sysroot = fs::canonicalize(&cfg.sysroot)?;
     let ntddi = latest_ntddi(&inc)?;
     eprintln!("NTDDI_VERSION = {ntddi}");
     let netfx = cfg.netfx.as_deref().map(fs::canonicalize).transpose()?;
-    let roots = roots(&inc, &sysroot, netfx.as_deref());
+    let wdk = cfg.wdk.as_ref().map(Wdk::new).transpose()?;
+    let (roots, dirs, flags, preludes): (_, Vec<PathBuf>, &[&str], _) = if cfg.kernel {
+        let w = wdk.as_ref().ok_or_else(|| anyhow!("kernel-mode headers need the WDK"))?;
+        let roots = vec![Root { prefix: "wdk/km", dir: w.km.clone(), only: "" }, Root { prefix: "wdk/shared", dir: w.shared.clone(), only: "" }];
+        let dirs = vec![w.km.join("crt"), w.km.clone(), w.shared.clone(), inc.join("shared")];
+        (roots, dirs, &["/kernel"], kernel_preludes(&ntddi))
+    } else {
+        let mut dirs = vec![sysroot.join("crt/include"), inc.join("ucrt"), inc.join("um"), inc.join("shared"), inc.join("winrt")];
+        dirs.extend(netfx.clone());
+        // After the SDK's: the WDK only adds headers.
+        if let Some(w) = &wdk {
+            dirs.extend([w.um.clone(), w.shared.clone()]);
+            dirs.extend(w.umdf.clone());
+        }
+        (roots(&inc, &sysroot, netfx.as_deref(), wdk.as_ref()), dirs, &["/EHsc"], preludes(&ntddi))
+    };
     let wall = std::time::Instant::now();
     let work_root = std::path::absolute(&cfg.work)?;
     // The plugin first: PCH builds run it too, to list the prelude's uuids.
     let plugin = build_plugin(&work_root.join("plugin"))?;
-    let mut ctx = Ctx { inc, sysroot, netfx, stats: Stats::default(), preludes: preludes(&ntddi), pch: Vec::new(), plugin, keep: cfg.keep };
+    let mut ctx = Ctx { dirs, flags, stats: Stats::default(), preludes, pch: Vec::new(), plugin, keep: cfg.keep };
     ctx.pch = if cfg.pch {
         let dir = work_root.join("pch");
         (0..ctx.preludes.len()).into_par_iter().map(|v| ctx.build_pch(v, &dir)).collect::<Result<_>>()?
@@ -685,7 +743,8 @@ pub fn run(cfg: &Cfg) -> Result<()> {
         }))?,
     )?;
     let facts = aggregate(&cfg.work, &results, uuids, &fail_keys)?;
-    commie_core::save(&cfg.out, &HeaderFacts { sdk_version: cfg.sdk_version.clone(), aw_macros: aw_macros(&ctx.inc)?, ..facts })
+    let wdk_version = cfg.wdk.as_ref().map(|w| w.version.clone());
+    commie_core::save(&cfg.out, &HeaderFacts { sdk_version: cfg.sdk_version.clone(), wdk_version, kernel: cfg.kernel, aw_macros: aw_macros(&inc)?, ..facts })
 }
 
 fn first_error(log: &str) -> String {

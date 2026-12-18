@@ -21,7 +21,7 @@ that two strategies run code with, `crates/cli` the command.
 ```sh
 cargo build --release; alias commie=target/release/commie
 
-commie assets sdk --accept-license              # Windows SDK, CRT, ATL, WinRT metadata, .NET Framework SDK
+commie assets sdk --accept-license              # Windows SDK, CRT, ATL, WinRT metadata, .NET Framework SDK, WDK
 commie assets windows --iso Windows11.iso --lof LOF.iso --build 26300
 commie assets symbols --build 26300
 
@@ -47,7 +47,10 @@ curl -LO https://wimlib.net/downloads/wimlib-1.14.4.tar.gz && tar xzf wimlib-1.1
 
 Runs `xwin` (download, unpack, splat) into `vendor/sysroot`, then fetches packages of the same Visual
 Studio manifest that xwin doesn't unpack: WinRT `.winmd` files (`vendor/winmd`) and the .NET Framework
-SDK (`vendor/netfx`: cor.h, metahost.h, corprof.h, type libraries). `--extras-only` does just the latter.
+SDK (`vendor/netfx`: cor.h, metahost.h, corprof.h, type libraries). Then the Windows Driver Kit's headers
+(`vendor/wdk`), from NuGet's `Microsoft.Windows.WDK.x64`: its newest release for the SDK's version, checked against
+NuGet's SHA-512. The WDK's headers name files in another case than they have (`<WinUsb.h>`), so each such spelling
+is linked to its file, next to the header that asks. `--extras-only` does all but xwin.
 
 ### `assets windows`
 
@@ -120,7 +123,9 @@ Headers that don't compile with the plain prelude are retried with others, in or
 `INITGUID` (GUID redefinitions); with common prerequisites (winsock2, ole2, richedit, ks/ksmedia, d3d9, lm, …);
 plus ATL (`atlbase.h`/`atlcom.h`); plus `cor.h`. Alternatives are probed syntax-only (`/Zs`).
 What only a few headers need (`mfreadwrite.h` wants `mfidl.h` first) is listed in `prerequisites.rs` and goes
-between the prelude and the header. 2,127 of 2,220 headers compile; those that don't are for kernel mode or C,
+between the prelude and the header. The WDK's user-mode headers are compiled too, after the SDK's on the include path:
+its `um/` (as `wdk/um/…`: sensor, portable device and SideShow class extensions) and UMDF 1 (as `wdk/umdf/…`:
+`wudfddi.h`, `wudfusb.h`). 2,150 of 2,254 headers compile; those that don't are for kernel mode or C,
 helpers for implementing something, or lack files, and nearly all declare no interfaces.
 `status.json` records which prelude worked (tried first next run) and, for failures, a hash of the
 header and preludes: an unchanged failure only retries the plain prelude. Failures are listed in
@@ -138,6 +143,15 @@ The document has each type once, as its defining header declares it: (IID, name)
 an IID, the name any other, and WinRT `ABI::` types. Unrelated interfaces that share a name
 (`IResourceManager` in strmif.h and TxDtc.h) are all there. Bases are recorded with the IID they have in that
 compilation (`base_guids`). `aw_macros` lists the names that headers `#define` to `...A`/`...W`.
+
+### `kernel-headers`
+
+The WDK's `km/` and `shared/` (as `wdk/km/…`, `wdk/shared/…`), compiled the same way but as drivers are: `/kernel`,
+the WDK's kernel CRT, and `ntddk.h` (or `ntifs.h`) instead of `windows.h`. This is PortCls (`IResourceList`, `IPort`,
+the miniports), DirectMusic's and DRM's kernel interfaces, KS's kernel COM and `stdunk.h`'s `CUnknown`. They are
+declared without uuids: their IIDs are `IID_` constants. It is a document of its own, `kernel-headers.json`, because
+`km/punknown.h` declares an `IUnknown` and `IID_IUnknown` of its own (with `0xc0` two bytes late), which are
+another interface of the same names. 145 of 235 headers compile, and all 7 that declare interfaces in kernel mode.
 
 ### `winmd`
 
@@ -287,7 +301,7 @@ references are links.
 
 | Source | Trusted for |
 |---|---|
-| headers, metadata | everything they declare; metadata's projected types and parameter names win |
+| headers, metadata | everything they declare; metadata's projected types and parameter names win. A name in a header means what the same document (SDK and user-mode WDK, or kernel-mode WDK) declares |
 | type libraries | parameter names, flags, DISPIDs, help strings, coclasses' interfaces; whole types no header has. Registered names win over theirs if they are the same but qualified (`System.Random`). A library may carry an older version, so its methods must match by slot, name and parameter count |
 | proxies | exact method counts, parameter directions, MIDL's interface names, bases within a file |
 | registry | names where nothing better is known. Nothing else: `NumMethods` and the like are often wrong |
@@ -363,9 +377,9 @@ right. With build 26300 and SDK 10.0.28000:
 
 | | With a proxy | Implementations only |
 |---|---|---|
-| Length | 99.96% | 98.81% where likely exact; upper bounds are exact 83.09% of the time |
-| Base | 99.01% | 95.56% |
-| Method names | 99.97% | 99.83% |
+| Length | 99.96% | 98.84% where likely exact; upper bounds are exact 83.14% of the time |
+| Base | 99.01% | 95.58% |
+| Method names | 99.97% | 99.84% |
 | C++ parameter types | 97.89% | 97.98% |
 
 ## Site

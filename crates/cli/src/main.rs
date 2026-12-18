@@ -63,12 +63,12 @@ enum Cmd {
 
 #[derive(Subcommand)]
 enum Assets {
-    /// Windows SDK, CRT, ATL, WinRT metadata and the .NET Framework SDK
+    /// Windows SDK, CRT, ATL, WinRT metadata, the .NET Framework SDK and the WDK's headers
     Sdk {
         /// Accept the Microsoft SDK license (needed by xwin)
         #[arg(long)]
         accept_license: bool,
-        /// Only the packages xwin doesn't unpack (metadata, .NET Framework SDK)
+        /// Only the packages xwin doesn't unpack (metadata, .NET Framework SDK, WDK)
         #[arg(long)]
         extras_only: bool,
     },
@@ -103,6 +103,7 @@ enum Assets {
 #[derive(Clone, Copy, PartialEq, ValueEnum)]
 enum Strategy {
     Headers,
+    KernelHeaders,
     Winmd,
     Typelibs,
     Components,
@@ -124,10 +125,10 @@ struct HeaderOpts {
     /// Keep .obj/.pdb/.dll work files
     #[arg(long)]
     keep: bool,
-    /// Only headers whose path contains this (writes headers.partial.json)
+    /// Only headers whose path contains this (writes *headers.partial.json)
     #[arg(long)]
     filter: Option<String>,
-    /// Only every Nth header, for timing (writes headers.partial.json)
+    /// Only every Nth header, for timing (writes *headers.partial.json)
     #[arg(long)]
     sample: Option<usize>,
     /// Don't precompile the preludes
@@ -170,7 +171,8 @@ impl Cli {
                     sdk::splat(&cache, &v.join("sysroot"))?;
                 }
                 sdk::fetch_winmd(&cache, &v.join("winmd"))?;
-                sdk::fetch_netfx(&cache, &v.join("netfx"))
+                sdk::fetch_netfx(&cache, &v.join("netfx"))?;
+                sdk::fetch_wdk(&cache, &v.join("sysroot"), &v.join("wdk"))
             }
             Assets::Windows { decode_only: true, .. } => windows::decode_payload(&self.corpus(), &v.join("tools/lib")),
             Assets::Windows { iso, lof, all_files, fill, .. } => windows::extract::run_extract(&windows::extract::Cfg {
@@ -193,15 +195,26 @@ impl Cli {
         let name = s.to_possible_value().unwrap();
         eprintln!("== {}", name.get_name());
         match s {
-            Strategy::Headers => {
-                if netfx.is_none() {
+            Strategy::Headers | Strategy::KernelHeaders => {
+                let kernel = s == Strategy::KernelHeaders;
+                if netfx.is_none() && !kernel {
                     eprintln!("no .NET Framework SDK; `commie assets sdk` fetches it");
                 }
+                let wdk = sdk::find_wdk(&v.join("wdk"));
+                if wdk.is_none() {
+                    eprintln!("no WDK; `commie assets sdk` fetches it");
+                    if kernel {
+                        return Ok(());
+                    }
+                }
                 let partial = h.filter.is_some() || h.sample.is_some();
+                let file = if kernel { facts::headers::KERNEL_FILE } else { facts::headers::FILE };
                 return facts::headers::run(&facts::headers::Cfg {
                     sysroot: v.join("sysroot"),
-                    out: out(if partial { "headers.partial.json" } else { facts::headers::FILE }),
-                    work: self.out.join("work/headers"),
+                    out: out(&if partial { file.replace(".json", ".partial.json") } else { file.into() }),
+                    work: self.out.join(if kernel { "work/kernel-headers" } else { "work/headers" }),
+                    wdk,
+                    kernel,
                     sdk_version: h.sdk_version.clone(),
                     keep: h.keep,
                     filter: h.filter.clone(),

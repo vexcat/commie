@@ -1,8 +1,8 @@
 //! What particular headers expect their includer to have included or defined, and don't say.
 //!
 //! Goes between the prelude and the header. Headers that many others need are in the preludes.
-//! Not here: headers for kernel mode or C, which declare nothing COM; TAPI's MSP base classes;
-//! cellularapi_oem.h, which includes a file the SDK lacks.
+//! Not here: the SDK's headers for kernel mode or C, which declare nothing COM; TAPI's MSP base
+//! classes; cellularapi_oem.h, which includes a file the SDK lacks.
 
 /// (header names, what goes before them)
 const PREREQUISITES: &[(&[&str], &str)] = &[
@@ -82,6 +82,9 @@ const PREREQUISITES: &[(&[&str], &str)] = &[
     (&["vswriter.h"], "#include <vss.h>\n"),
     (&["vsbackup.h"], "#include <vss.h>\n#include <vswriter.h>\n"),
     (&["rpcproxy.h"], "#define RPCPROXY_ENABLE_CPP_NO_CINTERFACE\n"),
+    // The WDK's, kernel mode: what audio and streaming drivers include first.
+    (&["dmusicks.h", "drmk.h"], "#include <portcls.h>\n"),
+    (&["kcom.h"], "#include <windef.h>\n#include <ks.h>\n#include <unknown.h>\n"),
 ];
 
 /// Headers that shift negative constants, which C++ allows since C++20. (Not for all: it looks
