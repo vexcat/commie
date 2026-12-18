@@ -216,7 +216,10 @@ struct Place<'a> {
     rules: BTreeMap<String, Vec<String>>,
 }
 
-fn places<'a>(files: &'a [File<'a>]) -> Vec<(&'a str, Vec<Place<'a>>)> {
+/// Each binary's places, and every IID its classes answer.
+type Places<'a> = Vec<(&'a str, Vec<Place<'a>>, BTreeSet<&'a str>)>;
+
+fn places<'a>(files: &'a [File<'a>]) -> Places<'a> {
     files
         .par_iter()
         .map(|f| {
@@ -235,7 +238,8 @@ fn places<'a>(files: &'a [File<'a>]) -> Vec<(&'a str, Vec<Place<'a>>)> {
                     out.push(Place { sym: v.sym, iids: gs.clone(), rules });
                 }
             }
-            (f.path, out)
+            let all = f.classes.iter().flat_map(|c| &c.entries).filter_map(|e| e.iid).filter(|g| !COMMON.contains(g)).collect();
+            (f.path, out, all)
         })
         .collect()
 }
@@ -244,13 +248,15 @@ fn places<'a>(files: &'a [File<'a>]) -> Vec<(&'a str, Vec<Place<'a>>)> {
 type Cands<'a> = BTreeMap<String, BTreeMap<&'a str, BTreeMap<String, Vec<(&'a str, &'a str)>>>>;
 
 /// What the places say about IIDs, given what is `known`: rule -> IID -> name -> binaries.
-fn placed<'a>(places: &[(&'a str, Vec<Place<'a>>)], known: &HashMap<&str, Vec<String>>) -> Cands<'a> {
+fn placed<'a>(places: &Places<'a>, known: &HashMap<&str, Vec<String>>) -> Cands<'a> {
     let from: Vec<(&str, Said)> = places
         .par_iter()
-        .map(|(file, f)| {
+        .map(|(file, f, all)| {
             let mut out = Said::new();
-            // A name another IID here has isn't this one's.
-            let taken: HashMap<String, BTreeSet<&str>> = f.iter().flat_map(|p| &p.iids).fold(HashMap::new(), |mut m: HashMap<String, BTreeSet<&str>>, g| {
+            // A name another IID here has isn't this one's. (Here: anywhere in the binary, also
+            // where no vftable is placed: `CStateObject` answers ID3D12StateObject at such an
+            // offset, and a private IID next to its `CPrivateDataImpl<ID3D12StateObject>`.)
+            let taken: HashMap<String, BTreeSet<&str>> = all.iter().fold(HashMap::new(), |mut m: HashMap<String, BTreeSet<&str>>, g| {
                 for k in known.get(g).into_iter().flatten() {
                     m.entry(bare(k)).or_default().insert(g);
                 }

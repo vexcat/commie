@@ -441,6 +441,53 @@ fn queried<'a>(file: &'a QiFile, vft: Option<&'a VftFile>, mapped: &BTreeSet<&st
     out
 }
 
+/// Vftables for classes whose interfaces sit where none of their own vftables are: those of a
+/// wrapper that isn't ATL's (D3D's `CLayeredObject<CDevice>::CContainedObject` holds
+/// `CDevice`'s). A wrapper is a class that has the class as a template argument or encloses
+/// it; its vftables are placed by its QueryInterface, from wherever its object starts, so they
+/// are shifted to where most of them meet the class's interfaces.
+fn borrow<'a>(classes: &mut [Class<'a>], qi: &'a QiFile, vft: &'a VftFile) {
+    let by_rva: HashMap<u32, &Vftable> = vft.vftables.iter().map(|v| (v.rva, v)).collect();
+    for c in classes.iter_mut() {
+        let ClassId::Symbol(scope) = &c.id else { continue };
+        let have: BTreeSet<u64> = c.vftables.iter().map(|v| v.offset).collect();
+        let offs: BTreeSet<i64> = c.entries.iter().filter_map(Entry::own).map(|x| x.1 as i64).collect();
+        if offs.iter().all(|o| have.contains(&(*o as u64))) {
+            continue;
+        }
+        let (as_arg, nested) = ([format!("V{scope}"), format!("U{scope}")], format!("@{scope}"));
+        let wraps = |s: &str| s != scope && (as_arg.iter().any(|a| s.contains(a.as_str())) || s.ends_with(nested.as_str()));
+        // (wrapper, shift) -> how many of its vftables land on an interface.
+        let mut hits: BTreeMap<(usize, i64), usize> = BTreeMap::new();
+        let wrappers: Vec<&QiClass> = qi.classes.iter().filter(|w| wraps(&w.scope)).collect();
+        for (i, w) in wrappers.iter().enumerate() {
+            for v in w.vftables.iter().filter_map(|v| v.offset) {
+                for o in &offs {
+                    *hits.entry((i, o - v)).or_default() += 1;
+                }
+            }
+        }
+        let Some(&top) = hits.values().max() else { continue };
+        let mut best = hits.iter().filter(|x| *x.1 == top);
+        let (&(i, shift), _) = best.next().unwrap();
+        let w = wrappers[i];
+        let placed: Vec<_> = w.vftables.iter().filter_map(|v| Some((v, v.offset? + shift))).collect();
+        // Clearly so: several, most of the wrapper's, and no other way as good. (Vftables
+        // 8 bytes apart meet interfaces 8 bytes apart at many shifts.)
+        if best.next().is_some() || top < 3 || top * 2 < placed.len() || placed.iter().any(|p| p.1 < 0) {
+            continue;
+        }
+        for (v, o) in placed {
+            let Some(table) = by_rva.get(&v.rva) else { continue };
+            let Some(sym) = table.symbols.iter().find(|s| s.strip_prefix("??_7") == Some(&v.sym)) else { continue };
+            if !have.contains(&(o as u64)) {
+                c.vftables.push(Vft { rva: v.rva, sym, target: target(sym), offset: o as u64, slots: slots(&vft.functions, &table.slots, &w.scope) });
+            }
+        }
+        c.vftables.sort_by_key(|v| v.offset);
+    }
+}
+
 /// Every binary with classes or COM vftables, in path order.
 pub fn read<'a>(atl: &'a AtlFacts, qi: &'a QiFacts, vfts: &'a VftableFacts) -> Vec<File<'a>> {
     type Parts<'a> = (Option<&'a AtlFile>, Option<&'a QiFile>, Option<&'a VftFile>);
@@ -477,6 +524,9 @@ pub fn read<'a>(atl: &'a AtlFacts, qi: &'a QiFacts, vfts: &'a VftableFacts) -> V
             }
             if let Some(f) = qi {
                 classes.extend(queried(f, vft, &mapped, &bases));
+                if let Some(v) = vft {
+                    borrow(&mut classes, f, v);
+                }
             }
             File { comp, path, classes, vftables: vft }
         })
@@ -502,6 +552,39 @@ mod tests {
         assert_eq!(canonical("?$produce@UFoo@implementation@winrt@@UIBar@34@@impl@winrt@@"), "Foo@implementation@winrt@@");
         assert_eq!(canonical("?$RuntimeClass@UIFoo@@@WRL@Microsoft@@"), "?$RuntimeClass@UIFoo@@@WRL@Microsoft@@");
         assert_eq!(canonical("CFoo@Ns@@"), "CFoo@Ns@@");
+    }
+
+    /// `CFoo`'s interfaces at 16..40, a wrapper's vftables placed from 0 (as D3D's
+    /// `CLayeredObject<CFoo>::CContainedObject`).
+    fn borrowed(wrapper: &str, at: &[i64]) -> Vec<(u64, Option<String>)> {
+        let names = ["IA", "IB", "IC", "ID"];
+        let vft: VftFile = serde_json::from_value(serde_json::json!({
+            "comp": "", "path": "", "functions": {},
+            "vftables": names.iter().enumerate().map(|(i, n)| serde_json::json!({"rva": 0x100 + 8 * i, "symbols": [format!("??_7{wrapper}6B{n}@@@")], "slots": []})).collect::<Vec<_>>(),
+        }))
+        .unwrap();
+        let qi: QiFile = serde_json::from_value(serde_json::json!({
+            "comp": "", "path": "",
+            "classes": [{
+                "scope": wrapper, "entries": [], "styles": [], "runs": 0, "open": 0, "ran": 0, "total": 0,
+                "vftables": names.iter().zip(at).enumerate().map(|(i, (n, o))| serde_json::json!({"sym": format!("{wrapper}6B{n}@@@"), "rva": 0x100 + 8 * i, "offset": o})).collect::<Vec<_>>(),
+            }],
+        }))
+        .unwrap();
+        let entries = names.iter().enumerate().map(|(i, n)| Entry { iid: Some(n), kind: "simple", offset: Some(16 + 8 * i as u64), handler: None, via: None }).collect();
+        let mut classes = vec![Class { id: ClassId::Symbol("CFoo@@".into()), name: "CFoo".into(), found: Found::ComMap, partial: false, clsid: None, entries, vftables: vec![] }];
+        borrow(&mut classes, &qi, &vft);
+        classes.remove(0).vftables.into_iter().map(|v| (v.offset, v.target)).collect()
+    }
+
+    #[test]
+    fn borrows() {
+        let v = borrowed("CContainedObject@?$CLayeredObject@VCFoo@@@@", &[0, 8, 16, 24]);
+        assert_eq!(v, [(16, Some("IA".into())), (24, Some("IB".into())), (32, Some("IC".into())), (40, Some("ID".into()))]);
+        // Not a wrapper of CFoo.
+        assert!(borrowed("CContainedObject@?$CLayeredObject@VCFooBar@@@@", &[0, 8, 16, 24]).is_empty());
+        // Too few meet the interfaces wherever they go.
+        assert!(borrowed("?$CLayeredObject@VCFoo@@@@", &[0, 100, 200, 300]).is_empty());
     }
 
     #[test]
