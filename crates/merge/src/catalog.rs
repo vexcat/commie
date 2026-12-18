@@ -180,15 +180,36 @@ impl Item {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct NameEvidence {
     /// `symbol` (the GUID's own), `iid` (a generic instance's, a hash of its name), `manual`
     /// (see `note`) or the pattern most binaries follow.
     pub rule: String,
+    /// Hints (a symbol in a binary) that give this name, of all hints about the IID.
     pub votes: u32,
     pub of: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// The symbols that give the name, the most widespread first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hints: Vec<NameHint>,
+    /// Symbols that give the IID other names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub against: Vec<NameHint>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct NameHint {
+    /// `symbol` (the IID's own: `IID_IFoo`), `vftable` (what the class answers the IID
+    /// with), `function` (code using the IID) or `class` (a XAML class whose QueryInterface
+    /// answers the IID, as only it and its descendants do, with the object itself).
+    pub kind: String,
+    /// Demangled.
+    pub symbol: String,
+    /// Names of the binaries it is in: the first few.
+    pub files: Vec<String>,
+    /// How many binaries.
+    pub count: u32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]

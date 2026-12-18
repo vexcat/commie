@@ -465,7 +465,7 @@ fn merge(facts: &Facts, clock: &mut Clock) -> Catalog {
         e.propose(&name, rank::SYMBOLS);
         n.others.iter().for_each(|o| e.alias(o));
         if e.name == name {
-            e.name_from = Some(NameEvidence { rule: n.rule, votes: n.votes, of: n.of, note: None });
+            e.name_from = Some(NameEvidence { rule: n.rule, votes: n.votes, of: n.of, note: None, hints: n.hints, against: n.against });
         }
     }
     // Names their own symbols get wrong, or that would pass for another interface's.
@@ -479,7 +479,7 @@ fn merge(facts: &Facts, clock: &mut Clock) -> Catalog {
                 e.alias(&old);
             }
             e.name_rank = rank::DECLARED;
-            e.name_from = Some(NameEvidence { rule: "manual".into(), votes: 1, of: 1, note: Some(note.into()) });
+            e.name_from = Some(NameEvidence { rule: "manual".into(), votes: 1, of: 1, note: Some(note.into()), ..Default::default() });
         }
     }
     // Type libraries' names aren't always those that binaries use (`Recordset` / `IDAORecordsetW`).
@@ -539,7 +539,7 @@ mod tests {
             name: "IFoo".into(),
             guid: guid.map(String::from),
             headers: if guid.is_none() { vec![("um/foo.h".into(), 1)] } else { vec![] },
-            name_from: guid.map(|_| NameEvidence { rule: "symbol".into(), votes: 1, of: 1, note: None }),
+            name_from: guid.map(|_| NameEvidence { rule: "symbol".into(), votes: 1, of: 1, ..Default::default() }),
             interface: Some(Interface { methods, slots, extent, shape, ..Default::default() }),
             ..Default::default()
         }

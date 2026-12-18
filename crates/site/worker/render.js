@@ -228,7 +228,40 @@ function nameFrom(e) {
   if (!f) return '';
   return f.rule === 'iid' ? '<p class="named">Name proven by the IID, a hash of the generic definition and the type arguments.</p>'
     : f.rule === 'manual' ? `<p class="named">Named manually. ${esc(f.note || '')}</p>`
-    : `<p class="named">Name from ${f.rule === 'symbol' ? 'the IID’s own symbol' : `implementers’ or callers’ symbols (${esc(f.rule)})`}, ${f.votes} of ${f.of} occurrences.</p>`;
+    : `<p class="named">${namedBy(f)}</p>`;
+}
+
+// Kinds of symbols that give names, one and several, and what they have to do with the IID.
+const NAMED_BY = {
+  symbol: ['symbol', 'symbols', '', ''],
+  vftable: ['vftable', 'vftables', ', which its class’s QueryInterface returns for this IID', ', which their classes’ QueryInterface methods return for this IID'],
+  function: ['function', 'functions', ', whose code uses this IID', ', whose code uses this IID'],
+  class: ['XAML class', 'XAML classes', ', whose QueryInterface answers this IID with the object itself, as only it and its descendants do',
+    ', whose QueryInterface answers this IID with the object itself, as only they and their descendants do'],
+};
+
+// "symbol IID_IFoo in foo.dll and bar.dll; and vftables …"
+function namedSymbols(hs) {
+  const files = h => {
+    const fs = h.files.map(x => `<code>${esc(x)}</code>`);
+    const more = h.count - h.files.length;
+    if (more > 0) fs.push(`${more} other binar${more === 1 ? 'y' : 'ies'}`);
+    return fs.length > 1 ? `${fs.slice(0, -1).join(', ')} and ${fs[fs.length - 1]}` : fs[0];
+  };
+  const kinds = [...new Set(hs.map(h => h.kind))];
+  return kinds.map(k => {
+    const of = hs.filter(h => h.kind === k), many = of.length > 1;
+    const [one, several, why, whyMany] = NAMED_BY[k] || [esc(k), esc(k), '', ''];
+    return `${many ? several : one} ${of.map(h => `<code>${esc(h.symbol)}</code> in ${files(h)}`).join('; ')}${many ? whyMany : why}`;
+  }).join('; and ');
+}
+
+// "Name from symbol IID_IFoo in foo.dll", and the symbols that disagree.
+function namedBy(f) {
+  if (!f.hints || !f.hints.length) return 'Name from symbols.';
+  let h = `Name from ${namedSymbols(f.hints)}.`;
+  if (f.against && f.against.length) h += ` Other names come from ${namedSymbols(f.against)}.`;
+  return h;
 }
 
 function entityBody(e) {

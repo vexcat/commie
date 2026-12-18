@@ -11,7 +11,8 @@
 //! come from is a *rule* (`Microsoft::WRL::ComPtr::As#1.0`), and `decide` scores the rules
 //! on the IIDs whose names are known from elsewhere: only rules that are right there name
 //! the others.
-use crate::classes::{Entry, File};
+use crate::catalog::NameHint;
+use crate::classes::{self, Entry, File};
 use crate::spelling::{bare, canon, interface_like, own_name, pretty, same};
 use commie_core::msname::{self, Arg, Name};
 use commie_facts::guidsymbols::GuidSymbolFacts;
@@ -115,30 +116,44 @@ fn single_iid<'a>(f: &'a Function, iids: &HashSet<&str>) -> Option<&'a str> {
     (s.len() == 1).then(|| s.into_iter().next())?
 }
 
+/// What one binary says: (rule, IID, name) -> the symbol saying it.
+type Said<'a> = BTreeMap<(String, &'a str, String), &'a str>;
+
+/// Adds what each binary says to `out`.
+fn tally<'a>(out: &mut Cands<'a>, said: Vec<(&'a str, Said<'a>)>) {
+    for (file, m) in said {
+        for ((r, g, n), sym) in m {
+            out.entry(r).or_default().entry(g).or_default().entry(n).or_default().push((file, sym));
+        }
+    }
+}
+
 /// What GUIDs' own symbols and template functions say: rule -> IID -> name -> binaries.
 fn asked<'a>(symbols: &'a GuidSymbolFacts, refs: &'a ReferenceFacts, iids: &HashSet<&str>) -> Cands<'a> {
     let own = symbols.files.par_iter().map(|f| {
-        f.symbols
-            .iter()
-            .filter(|(_, g)| iids.contains(g.as_str()) || looks_like_guid(g))
-            .filter_map(|(s, g)| Some(("symbol".to_string(), g.as_str(), own_name(s)?)))
-            .collect::<BTreeSet<_>>()
+        let mut out = Said::new();
+        for (s, g) in f.symbols.iter().filter(|(_, g)| iids.contains(g.as_str()) || looks_like_guid(g)) {
+            if let Some(n) = own_name(s) {
+                out.entry(("symbol".to_string(), g.as_str(), n)).or_insert(s.as_str());
+            }
+        }
+        (f.path.as_str(), out)
     });
     let templates = refs.files.par_iter().map(|f| {
-        let mut out = BTreeSet::new();
+        let mut out = Said::new();
         for x in &f.functions {
             let Some(g) = single_iid(x, iids) else { continue };
             let Some(n) = msname::function(&x.symbol) else { continue };
             let mut v = Vec::new();
             arguments(&n, "", &mut v);
-            out.extend(v.into_iter().map(|(r, n)| (r, g, n)));
+            for (r, n) in v {
+                out.entry((r, g, n)).or_insert(x.symbol.as_str());
+            }
         }
-        out
+        (f.path.as_str(), out)
     });
     let mut out: Cands = BTreeMap::new();
-    for (r, g, n) in own.chain(templates).collect::<Vec<_>>().into_iter().flatten() {
-        *out.entry(r).or_default().entry(g).or_default().entry(n).or_default() += 1;
-    }
+    tally(&mut out, own.chain(templates).collect());
     out
 }
 
@@ -196,11 +211,12 @@ fn vftable_names(sym: &str) -> Vec<(String, String)> {
 /// A subobject of a class: the IIDs answered with it, in the order they are compared, and
 /// what its vftable's symbol may name.
 struct Place<'a> {
+    sym: &'a str,
     iids: Vec<&'a str>,
     rules: BTreeMap<String, Vec<String>>,
 }
 
-fn places<'a>(files: &'a [File<'a>]) -> Vec<Vec<Place<'a>>> {
+fn places<'a>(files: &'a [File<'a>]) -> Vec<(&'a str, Vec<Place<'a>>)> {
     files
         .par_iter()
         .map(|f| {
@@ -216,22 +232,23 @@ fn places<'a>(files: &'a [File<'a>]) -> Vec<Vec<Place<'a>>> {
                     for (r, n) in vftable_names(v.sym) {
                         rules.entry(r).or_default().push(n);
                     }
-                    out.push(Place { iids: gs.clone(), rules });
+                    out.push(Place { sym: v.sym, iids: gs.clone(), rules });
                 }
             }
-            out
+            (f.path, out)
         })
         .collect()
 }
 
-type Cands<'a> = BTreeMap<String, BTreeMap<&'a str, BTreeMap<String, u32>>>;
+/// rule -> IID -> name -> (binary, the symbol there that gives it).
+type Cands<'a> = BTreeMap<String, BTreeMap<&'a str, BTreeMap<String, Vec<(&'a str, &'a str)>>>>;
 
 /// What the places say about IIDs, given what is `known`: rule -> IID -> name -> binaries.
-fn placed<'a>(places: &[Vec<Place<'a>>], known: &HashMap<&str, Vec<String>>) -> Cands<'a> {
-    let from: Vec<BTreeSet<(String, &str, String)>> = places
+fn placed<'a>(places: &[(&'a str, Vec<Place<'a>>)], known: &HashMap<&str, Vec<String>>) -> Cands<'a> {
+    let from: Vec<(&str, Said)> = places
         .par_iter()
-        .map(|f| {
-            let mut out = BTreeSet::new();
+        .map(|(file, f)| {
+            let mut out = Said::new();
             // A name another IID here has isn't this one's.
             let taken: HashMap<String, BTreeSet<&str>> = f.iter().flat_map(|p| &p.iids).fold(HashMap::new(), |mut m: HashMap<String, BTreeSet<&str>>, g| {
                 for k in known.get(g).into_iter().flatten() {
@@ -249,7 +266,7 @@ fn placed<'a>(places: &[Vec<Place<'a>>], known: &HashMap<&str, Vec<String>>) -> 
                         let k = known.get(g).map(Vec::as_slice).unwrap_or(&[]);
                         match names.iter().position(|n| canon(n).is_some_and(|n| k.iter().any(|k| same(k, &n)))) {
                             Some(i) => {
-                                out.insert((r.clone(), *g, names.remove(i)));
+                                out.entry((r.clone(), *g, names.remove(i))).or_insert(p.sym);
                             }
                             None => left.push(g),
                         }
@@ -257,37 +274,37 @@ fn placed<'a>(places: &[Vec<Place<'a>>], known: &HashMap<&str, Vec<String>>) -> 
                     let new: Vec<&str> = left.iter().copied().filter(|g| known.get(g).is_none_or(|k| k.is_empty())).collect();
                     match (&new[..], &names[..], &left[..]) {
                         ([g], [n], _) | ([], [n], [g]) => {
-                            out.insert((r.clone(), *g, n.clone()));
+                            out.entry((r.clone(), *g, n.clone())).or_insert(p.sym);
                         }
                         _ => {}
                     }
                     // A chain is compared in the order it is declared in.
                     if all.len() > 1 && all.len() == p.iids.len() {
-                        out.extend(p.iids.iter().zip(all).map(|(g, n)| (format!("{r} order"), *g, n.clone())));
+                        for (g, n) in p.iids.iter().zip(all) {
+                            out.entry((format!("{r} order"), *g, n.clone())).or_insert(p.sym);
+                        }
                     }
                 }
             }
             let mut given: HashMap<(String, String), BTreeSet<&str>> = HashMap::new();
-            for (r, g, n) in &out {
+            for (r, g, n) in out.keys() {
                 given.entry((r.clone(), n.clone())).or_default().insert(g);
             }
-            out.retain(|(r, g, n)| {
+            out.retain(|(r, g, n), _| {
                 let ours = canon(n).is_none_or(|n| taken.get(&bare(&n)).is_none_or(|t| t.contains(g)));
                 ours && given[&(r.clone(), n.clone())].iter().filter(|g| known.get(*g).is_none_or(|k| k.is_empty())).count() <= 1
             });
-            out
+            (*file, out)
         })
         .collect();
     let mut out: Cands = BTreeMap::new();
-    for (r, g, n) in from.into_iter().flatten() {
-        *out.entry(r).or_default().entry(g).or_default().entry(n).or_default() += 1;
-    }
+    tally(&mut out, from);
     out
 }
 
 /// XAML's classes answer an IID of their own with the object's address: the IID that only a
 /// class and its descendants (which answer everything it does) know.
-fn class_iids<'a>(files: &'a [File<'a>], known: &HashMap<&str, Vec<String>>) -> Vec<(&'a str, String)> {
+fn class_iids<'a>(files: &'a [File<'a>], known: &HashMap<&str, Vec<String>>) -> Vec<(&'a str, String, &'a str)> {
     let mut out = Vec::new();
     for f in files {
         let classes: Vec<(&str, BTreeSet<(&str, Option<u64>)>)> = f
@@ -316,7 +333,7 @@ fn class_iids<'a>(files: &'a [File<'a>], known: &HashMap<&str, Vec<String>>) -> 
                 of.entry(base).or_default().push(g);
             }
         }
-        out.extend(of.into_iter().filter(|(_, g)| g.len() == 1).map(|(i, g)| (g[0], classes[i].0.to_string())));
+        out.extend(of.into_iter().filter(|(_, g)| g.len() == 1).map(|(i, g)| (g[0], classes[i].0.to_string(), f.path)));
     }
     out
 }
@@ -343,6 +360,10 @@ pub struct Named {
     pub of: u32,
     /// What else its own symbols call it.
     pub others: Vec<String>,
+    /// The symbols giving the name.
+    pub hints: Vec<NameHint>,
+    /// Symbols giving it other names.
+    pub against: Vec<NameHint>,
 }
 
 fn agrees(known: &[String], name: &str) -> bool {
@@ -357,8 +378,8 @@ fn score(cands: &Cands, known: &HashMap<&str, Vec<String>>) -> HashMap<String, S
         for (g, names) in v {
             let Some(k) = known.get(g).filter(|k| !k.is_empty()) else { continue };
             // An interface counts once: right if most of its names are.
-            let right: u32 = names.iter().filter(|(n, _)| agrees(k, n)).map(|x| x.1).sum();
-            let all: u32 = names.iter().filter(|(n, _)| canon(n).is_some()).map(|x| x.1).sum();
+            let right: u32 = names.iter().filter(|(n, _)| agrees(k, n)).map(|x| x.1.len() as u32).sum();
+            let all: u32 = names.iter().filter(|(n, _)| canon(n).is_some()).map(|x| x.1.len() as u32).sum();
             if all > 0 {
                 if right * 2 > all { s.right += 1 } else { s.wrong += 1 }
             }
@@ -394,19 +415,23 @@ pub fn decide(files: &[File], symbols: &GuidSymbolFacts, refs: &ReferenceFacts, 
         for (g, n) in &out {
             now.insert(g, canon(&n.name).into_iter().collect());
         }
-        let mut votes: BTreeMap<&str, HashMap<String, (u32, BTreeMap<&str, u32>, BTreeMap<&str, u32>)>> = BTreeMap::new();
+        // IID -> name -> (votes, by rule, by spelling, (rule, binary, symbol)).
+        #[allow(clippy::type_complexity)]
+        let mut votes: BTreeMap<&str, HashMap<String, (u32, BTreeMap<&str, u32>, BTreeMap<&str, u32>, Vec<(&str, &str, &str)>)>> = BTreeMap::new();
         let here = placed(&places, &now);
         for (r, v) in asked.iter().chain(&here) {
             if r != "symbol" && !scores.get(r).is_some_and(Score::good) {
                 continue;
             }
             for (g, names) in v.iter().filter(|(g, _)| known.get(*g).is_none_or(|k| k.is_empty())) {
-                for (n, c) in names {
+                for (n, seen) in names {
                     let Some(k) = canon(n) else { continue };
+                    let c = seen.len() as u32;
                     let x = votes.entry(g).or_default().entry(k).or_default();
                     x.0 += c;
                     *x.1.entry(r).or_default() += c;
                     *x.2.entry(n).or_default() += c;
+                    x.3.extend(seen.iter().map(|(f, s)| (r.as_str(), *f, *s)));
                 }
             }
         }
@@ -420,13 +445,16 @@ pub fn decide(files: &[File], symbols: &GuidSymbolFacts, refs: &ReferenceFacts, 
             let mut v: Vec<_> = v.into_iter().collect();
             v.sort_by(|a, b| a.0.cmp(&b.0));
             let others = if own { v.iter().filter_map(|x| x.1.2.iter().next().filter(|_| x.1.1.contains_key("symbol"))).map(|x| x.0.to_string()).collect() } else { vec![] };
-            let best = v.into_iter().map(|x| x.1).max_by_key(|x| (x.1.get("symbol").copied().unwrap_or(0), x.0)).unwrap();
+            let i = v.iter().enumerate().max_by_key(|(_, x)| (x.1.1.get("symbol").copied().unwrap_or(0), x.1.0)).unwrap().0;
+            let best = v.swap_remove(i).1;
             if best.0 * 2 <= of && !own {
                 continue;
             }
             let name = best.2.into_iter().max_by_key(|(n, c)| (n.contains('.'), *c)).unwrap().0.to_string();
             let rule = best.1.into_iter().max_by_key(|x| (own && *x.0 == *"symbol", x.1)).unwrap().0.to_string();
-            out.insert(g.to_string(), Named { name, rule, votes: best.0, of, others });
+            let against: Vec<_> = v.iter().flat_map(|x| &x.1.3).copied().collect();
+            let against = hints("", &against);
+            out.insert(g.to_string(), Named { name, votes: best.0, of, others, hints: hints(&rule, &best.3), against, rule });
         }
         // A WinRT generic's IID is computed from its arguments: one name, one IID. (Unless the
         // IIDs' own symbols say otherwise: WinUI 2 and 3 have different types of one name.)
@@ -450,15 +478,62 @@ pub fn decide(files: &[File], symbols: &GuidSymbolFacts, refs: &ReferenceFacts, 
     // XAML classes, checked against those whose IIDs are named by now.
     let own = class_iids(files, &known);
     let of_class = |n: &str| n.rsplit([':', '.']).next().unwrap_or(n).to_string();
-    let (right, wrong) = own.iter().filter_map(|(g, n)| out.get(*g).map(|x| of_class(&x.name) == of_class(n))).fold((0, 0), |(a, b), x| if x { (a + 1, b) } else { (a, b + 1) });
+    let (right, wrong) = own.iter().filter_map(|(g, n, _)| out.get(*g).map(|x| of_class(&x.name) == of_class(n))).fold((0, 0), |(a, b), x| if x { (a + 1, b) } else { (a, b + 1) });
     let s = Score { right, wrong };
     if s.good() {
-        for (g, n) in own {
-            out.entry(g.to_string()).or_insert(Named { name: n, rule: "a class and its descendants only".into(), votes: 1, of: 1, others: vec![] });
+        for (g, n, file) in own {
+            let hints = vec![NameHint { kind: "class".into(), symbol: n.clone(), files: vec![file_name(file).into()], count: 1 }];
+            out.entry(g.to_string()).or_insert(Named { name: n, rule: "a class and its descendants only".into(), votes: 1, of: 1, others: vec![], hints, against: vec![] });
         }
     }
     eprintln!("names: {} patterns, {} right often enough; {} IIDs named", scores.len(), scores.values().filter(|s| s.good()).count(), out.len());
     out
+}
+
+/// `foo.dll` for `%windir%\system32\foo.dll`.
+fn file_name(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+/// A symbol as source code would spell it, for people.
+fn readable(rule: &str, sym: &str) -> (&'static str, String) {
+    if rule == "symbol" {
+        let s = match sym.strip_prefix('?') {
+            Some(_) if sym.starts_with("??$guid_v@") => msname::function(sym).map(|n| n.to_string()),
+            Some(m) => m.split('@').next().map(String::from),
+            None => None,
+        };
+        return ("symbol", s.unwrap_or_else(|| sym.into()));
+    }
+    if let Some((class, bases)) = msname::vftable(sym) {
+        let of = |n: &Name| pretty(n).replace('.', "::");
+        let s = if bases.is_empty() {
+            format!("{}::`vftable'", of(&class))
+        } else {
+            format!("{}::`vftable'{{for {}}}", of(&class), bases.iter().map(|b| format!("`{}'", of(b))).collect::<Vec<_>>().join("'s "))
+        };
+        return ("vftable", s);
+    }
+    let kind = if sym.starts_with("??_7") { "vftable" } else { "function" };
+    (kind, msname::function(sym).map(|n| n.to_string()).or_else(|| classes::readable(sym)).unwrap_or_else(|| sym.into()))
+}
+
+/// The symbols that give a name, from what each binary said: (rule, binary, symbol). Those
+/// following `rule` (the one chosen) first, then the most widespread.
+fn hints(rule: &str, said: &[(&str, &str, &str)]) -> Vec<NameHint> {
+    const SYMBOLS: usize = 3;
+    const FILES: usize = 4;
+    let mut by: BTreeMap<(bool, &str, String), BTreeSet<&str>> = BTreeMap::new();
+    for (r, f, s) in said {
+        let (kind, sym) = readable(r, s);
+        by.entry((*r != rule, kind, sym)).or_default().insert(file_name(f));
+    }
+    let mut v: Vec<_> = by.into_iter().collect();
+    v.sort_by(|a, b| (a.0.0, std::cmp::Reverse(a.1.len())).cmp(&(b.0.0, std::cmp::Reverse(b.1.len()))));
+    v.into_iter()
+        .take(SYMBOLS)
+        .map(|((_, kind, symbol), files)| NameHint { kind: kind.into(), symbol, count: files.len() as u32, files: files.into_iter().take(FILES).map(String::from).collect() })
+        .collect()
 }
 
 #[cfg(test)]
