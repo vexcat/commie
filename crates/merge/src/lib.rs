@@ -342,7 +342,6 @@ fn implementations(files: &[classes::File], made: &activation::Links, comps: &mu
                     // IUnknown's slots are the wrapper's; the rest are the class's own.
                     let functions = e
                         .own()
-                        .filter(|_| !coclasses.is_empty())
                         .and_then(|(_, o)| c.vftable_at(o, &at(o)))
                         .map(|v| {
                             let n = id.and_then(|i| items[i as usize].interface.as_ref()).map_or(v.slots.len(), |f| f.slots as usize);

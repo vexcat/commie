@@ -456,7 +456,7 @@ pub struct Answer {
     /// The base class whose COM map has the entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<String>,
-    /// Functions implementing it from slot 3 on (coclasses only).
+    /// Functions implementing it from slot 3 on.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub functions: Vec<Option<String>>,
 }
