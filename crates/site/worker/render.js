@@ -222,6 +222,15 @@ function list(title, items, e) {
 }
 
 // Body of one entity (no GUID heading: GUID pages may hold several entities).
+// Where the name comes from, under it; nothing if a declaration gives it.
+function nameFrom(e) {
+  const f = e.name_from;
+  if (!f) return '';
+  return f.rule === 'iid' ? '<p class="named">Name proven by the IID, a hash of the generic definition and the type arguments.</p>'
+    : f.rule === 'manual' ? `<p class="named">Named manually. ${esc(f.note || '')}</p>`
+    : `<p class="named">Name from ${f.rule === 'symbol' ? 'the IID’s own symbol' : `implementers’ or callers’ symbols (${esc(f.rule)})`}, ${f.votes} of ${f.of} occurrences.</p>`;
+}
+
 function entityBody(e) {
   let h = '';
   if (e.pid !== undefined) h += `<p>Property ID ${e.pid}</p>`;
@@ -251,12 +260,6 @@ function entityBody(e) {
   if (e.proxy_for && e.proxy_for.length) {
     const more = e.proxy_for_count > e.proxy_for.length ? ` (first ${e.proxy_for.length})` : '';
     h += `<h4>Proxy/stub for ${e.proxy_for_count} interface${e.proxy_for_count === 1 ? '' : 's'}${more}</h4><ul class="cols">${e.proxy_for.map(g => `<li>${guidHtml(g, e)}</li>`).join('')}</ul>`;
-  }
-  if (e.name_from) {
-    const f = e.name_from;
-    h += f.rule === 'iid' ? '<p class="sources">Name proven by the IID, a hash of the generic definition and the type arguments.</p>'
-      : f.rule === 'manual' ? `<p class="sources">Named manually. ${esc(f.note || '')}</p>`
-      : `<p class="sources">Name from ${f.rule === 'symbol' ? 'the IID’s own symbol' : `implementers’ or callers’ symbols (${esc(f.rule)})`}, ${f.votes} of ${f.of} occurrences.</p>`;
   }
   if (e.sources && e.sources.length) h += `<p class="sources">Sources: ${e.sources.map(esc).join(', ')}</p>`;
   return h;
@@ -315,7 +318,7 @@ export function itemPage(e, namesakes = []) {
     title: e.guid && !e.name.includes(e.guid) ? `${e.name} {${e.guid}}` : e.name,
     description: describe(e),
     path: urlOf(e),
-    main: `<div class="kind">${esc(e.kind)}</div><h1>${esc(e.name)}</h1>${e.guid ? guidLine(e.guid, e) : ''}${sameName(namesakes)}${entityBody(e)}`,
+    main: `<div class="kind">${esc(e.kind)}</div><h1>${esc(e.name)}</h1>${nameFrom(e)}${e.guid ? guidLine(e.guid, e) : ''}${sameName(namesakes)}${entityBody(e)}`,
   };
 }
 
@@ -331,7 +334,7 @@ export function winrtPage(es, namesakes) {
     description: clip(`${es.length} different WinRT types called ${name}.`),
     path: urlOf(es[0]),
     main: `<div class="kind">${es.length} types share this name</div><h1>${esc(name)}</h1>${sameName(namesakes)}`
-      + es.map(e => `<section class="ent"><div class="kind">${esc(e.kind)}</div><h2>${esc(e.name)}</h2>${entityBody(e)}</section>`).join(''),
+      + es.map(e => `<section class="ent"><div class="kind">${esc(e.kind)}</div><h2>${esc(e.name)}</h2>${nameFrom(e)}${entityBody(e)}</section>`).join(''),
   };
 }
 
@@ -347,7 +350,7 @@ export function guidPage(g, es) {
     h += `<table class="vt"><thead><tr><th>Name</th><th>Kind</th><th>PID</th><th>Defined in</th></tr></thead><tbody>${simple.map(e =>
       `<tr><td class="m">${esc(e.name)}</td><td>${esc(e.kind)}</td><td>${e.pid ?? ''}</td><td>${e.headers ? `<code>${esc(e.headers[0][0])}</code>` : ''}</td></tr>`).join('')}</tbody></table>`;
   }
-  for (const e of rich) h += `<section class="ent"><div class="kind">${esc(e.kind)}</div><h2>${esc(e.name)}</h2>${entityBody(e)}</section>`;
+  for (const e of rich) h += `<section class="ent"><div class="kind">${esc(e.kind)}</div><h2>${esc(e.name)}</h2>${nameFrom(e)}${entityBody(e)}</section>`;
   const names = [...new Set(es.map(e => e.name))];
   return {
     title: clip(`{${g}} ${names.slice(0, 3).join(', ')}${names.length > 3 ? ', \u2026' : ''}`),

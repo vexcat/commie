@@ -31,6 +31,7 @@ button { font:inherit; font-size:12px; border:1px solid var(--line); background:
 }
 .err { color:#c0392b; }
 .sources { color:var(--mut); font-size:13px; margin-top:2rem; }
+.named { color:var(--mut); font-size:13px; margin:-.25rem 0 .5rem; }
 .ent { border-top:1px solid var(--line); margin-top:1.5rem; padding-top:.5rem; }
 h1.g { font-family: ui-monospace, Consolas, monospace; font-size:1.3rem; }
 .vt tr[id] { scroll-margin-top:5rem; }
