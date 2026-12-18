@@ -262,7 +262,33 @@ function entityBody(e) {
   return h;
 }
 
-const guidLine = g => `<p class="guid"><code>{${esc(g)}}</code> <button data-copy="${esc(g)}">copy</button></p>`;
+// The GUID as plain text, which selects cleanly, and buttons that copy it as source code would spell it.
+// name: what to call it in declarations; an identifier is made from it.
+const PREFIXES = { interface: 'IID_', coclass: 'CLSID_', typelib: 'LIBID_' };
+function guidLine(g, e) {
+  const G = g.toUpperCase();
+  let id = e ? e.name.replace(/[^A-Za-z0-9_]+/g, '_').replace(/^(?=[0-9])/, '_') : '';
+  if (!/[A-Za-z0-9]/.test(id)) id = 'name';
+  else if (PREFIXES[e.kind] && !id.startsWith(PREFIXES[e.kind])) id = PREFIXES[e.kind] + id;
+  const h = G.replace(/-/g, '');
+  const bytes = h.slice(16).match(/../g).map(b => '0x' + b);
+  const fields = `0x${h.slice(0, 8)}, 0x${h.slice(8, 12)}, 0x${h.slice(12, 16)}`;
+  // As it lies in memory: Data1, Data2 and Data3 are little-endian.
+  const le = h.slice(0, 8).match(/../g).reverse().concat(h.slice(8, 12).match(/../g).reverse(), h.slice(12, 16).match(/../g).reverse(), h.slice(16).match(/../g));
+  const formats = [
+    ['plain', G],
+    ['{\u2026}', `{${G}}`],
+    ['DEFINE_GUID', `DEFINE_GUID(${id}, ${fields}, ${bytes.join(', ')});`],
+    ['__declspec(uuid)', `__declspec(uuid("${G}"))`],
+    ['const GUID', `const GUID ${id} = { ${fields}, { ${bytes.join(', ')} } };`],
+    ['[uuid]', `[uuid(${G})]`],
+    ['C# [Guid]', `[Guid("${G}")]`],
+    ['Rust', `GUID::from_u128(0x${G.slice(0, 8)}_${G.slice(9, 13)}_${G.slice(14, 18)}_${G.slice(19, 23)}_${G.slice(24)})`],
+    ['bytes', le.join(' ')],
+  ];
+  return `<p class="guid"><code>${esc(G)}</code></p><p class="copyas"><span class="k">Copy as</span> ${formats.map(([label, text]) =>
+    `<button type="button" data-copy="${esc(text)}" title="${esc(text)}">${esc(label)}</button>`).join(' ')} <span class="copied" aria-live="polite"></span></p>`;
+}
 
 // ---------------------------------------------------------------- pages
 // A page is { title, description, path, main }; path is its canonical URL's. The document around it: shell().
@@ -289,7 +315,7 @@ export function itemPage(e, namesakes = []) {
     title: e.guid && !e.name.includes(e.guid) ? `${e.name} {${e.guid}}` : e.name,
     description: describe(e),
     path: urlOf(e),
-    main: `<div class="kind">${esc(e.kind)}</div><h1>${esc(e.name)}</h1>${e.guid ? guidLine(e.guid) : ''}${sameName(namesakes)}${entityBody(e)}`,
+    main: `<div class="kind">${esc(e.kind)}</div><h1>${esc(e.name)}</h1>${e.guid ? guidLine(e.guid, e) : ''}${sameName(namesakes)}${entityBody(e)}`,
   };
 }
 

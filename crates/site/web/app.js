@@ -97,9 +97,32 @@ box.addEventListener('input', () => {
     show();
   }, 150);
 });
+// execCommand rather than navigator.clipboard, which needs a secure context and isn't everywhere.
+function copy(text) {
+  const t = document.createElement('textarea');
+  t.value = text;
+  t.setAttribute('readonly', '');  // No on-screen keyboard on phones.
+  t.style.cssText = 'position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;';
+  const focused = document.activeElement;
+  document.body.appendChild(t);
+  t.select();
+  t.setSelectionRange(0, text.length);  // iOS
+  let ok = false;
+  try { ok = document.execCommand('copy'); } catch {}
+  t.remove();
+  if (focused) focused.focus();
+  return ok;
+}
+let copiedTimer;
 document.addEventListener('click', ev => {
   const c = ev.target.closest('[data-copy]');
-  if (c) navigator.clipboard.writeText(c.dataset.copy);
+  if (!c) return;
+  const ok = copy(c.dataset.copy);
+  const status = c.parentElement.querySelector('.copied');
+  if (!status) return;
+  status.textContent = ok ? 'Copied' : 'Couldn\u2019t copy';
+  clearTimeout(copiedTimer);
+  copiedTimer = setTimeout(() => { status.textContent = ''; }, 1500);
 });
 window.addEventListener('popstate', () => { box.value = param(); show(); });
 if (query()) box.value = query();
