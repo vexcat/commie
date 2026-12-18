@@ -53,8 +53,13 @@ impl Items {
             i += 1;
             !dead[i - 1]
         });
-        for r in self.all.iter_mut().filter_map(|e| e.interface.as_mut()).flat_map(|f| &mut f.bases) {
-            r.item = r.item.map(|i| to[i as usize]);
+        for e in &mut self.all {
+            for r in e.interface.iter_mut().flat_map(|f| &mut f.bases) {
+                r.item = r.item.map(|i| to[i as usize]);
+            }
+            // (Whatever a dead item was proxy for stays, by the item that absorbed it: not one.)
+            e.proxy_for.retain(|&i| !dead[i as usize]);
+            e.proxy_for.iter_mut().for_each(|i| *i = to[*i as usize]);
         }
         self.by_guid.clear();
         for (i, e) in self.all.iter().enumerate() {

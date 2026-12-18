@@ -371,6 +371,27 @@ pub fn constants(facts: &HeaderFacts, items: &mut Items) {
     }
 }
 
+/// IID constants left on their own because, when [`constants`] ran, only binaries had their
+/// interface (portcls.h's IID_IWaveCyclicClock): another name for it now.
+pub fn fold_iids(items: &mut Items) {
+    let mut dead = vec![false; items.all.len()];
+    for c in 0..items.all.len() {
+        let e = &items.all[c];
+        let (Kind::Guid, Some(guid)) = (e.kind(), &e.guid) else { continue };
+        let Some(bare) = e.name.strip_prefix("IID_").or_else(|| e.name.strip_prefix("DIID_")).filter(|n| !n.is_empty()) else { continue };
+        let Some(i) = items.interface_called(guid, Some(bare)) else { continue };
+        let (bare, name, sources) = (clean(bare), e.name.clone(), e.sources.clone());
+        let f = &mut items.all[i];
+        if !f.is_named() {
+            f.propose(&bare, rank::SYMBOLS);
+        }
+        f.alias(&name);
+        sources.iter().for_each(|s| f.source(s));
+        dead[c] = true;
+    }
+    items.remove(&dead);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,6 +403,28 @@ mod tests {
         assert_eq!(iid_constant("?IID_ITextHost@@3U_GUID@@B"), Some("ITextHost"));
         assert_eq!(iid_constant("?IID_ITextHost@Other@@3U_GUID@@B"), None);
         assert_eq!(iid_constant("CLSID_Foo"), None);
+    }
+
+    /// An IID constant becomes another name of the interface that binaries found later.
+    #[test]
+    fn late_iids() {
+        let mut items = Items::default();
+        let c = items.add(Kind::Guid, "IID_IWaveCyclicClock".into(), rank::DECLARED, Some("1".into()));
+        items.all[c].source("sdk:1");
+        items.add(Kind::Guid, "IID_IOther".into(), rank::DECLARED, Some("2".into()));
+        items.add(Kind::Guid, "CLSID_Thing".into(), rank::DECLARED, Some("3".into()));
+        let named = items.add(Kind::Interface, "IWaveCyclicClock".into(), rank::SYMBOLS, Some("1".into()));
+        items.all[named].source("win:1");
+        items.add(Kind::Interface, "{3}".into(), rank::NONE, Some("3".into()));
+        items.add(Kind::Interface, "{4}".into(), rank::NONE, Some("4".into()));
+        items.add(Kind::Guid, "DIID_IFour".into(), rank::DECLARED, Some("4".into()));
+        fold_iids(&mut items);
+        let names: Vec<&str> = items.all.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["IID_IOther", "CLSID_Thing", "IWaveCyclicClock", "{3}", "IFour"]);
+        assert_eq!(items.all[2].aliases, ["IID_IWaveCyclicClock"]);
+        assert_eq!(items.all[2].sources, ["win:1", "sdk:1"]);
+        assert_eq!(items.with_guid("1"), [2]);
+        assert_eq!(items.all[4].aliases, ["DIID_IFour"]);
     }
 
     /// Same name, other class: WinUI 2 and 3. Same class, newer: the union.
