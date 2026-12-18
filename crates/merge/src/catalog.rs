@@ -182,11 +182,13 @@ impl Item {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct NameEvidence {
-    /// `symbol` (the GUID's own), `iid` (a generic instance's, a hash of its name) or the pattern
-    /// most binaries follow.
+    /// `symbol` (the GUID's own), `iid` (a generic instance's, a hash of its name), `manual`
+    /// (see `note`) or the pattern most binaries follow.
     pub rule: String,
     pub votes: u32,
     pub of: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]

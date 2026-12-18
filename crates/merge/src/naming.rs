@@ -20,9 +20,10 @@ use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Interfaces that code about any other interface mentions too.
-const COMMON: [&str; 10] = [
+const COMMON: [&str; 11] = [
     "00000000-0000-0000-0000-000000000000",
     "00000000-0000-0000-c000-000000000046", // IUnknown
+    "00000000-0000-0000-0000-c00000000046", // IUnknown, kernel-mode (punknown.h)
     "af86e2e0-b12d-4c6a-9c5a-d7aa65101e90", // IInspectable
     "94ea2b94-e9cc-49e0-c0ff-ee64ca8f5b90", // IAgileObject
     "00000003-0000-0000-c000-000000000046", // IMarshal

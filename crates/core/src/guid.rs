@@ -1,6 +1,9 @@
 //! GUIDs, kept as lowercase strings without braces.
 
 pub const IUNKNOWN: &str = "00000000-0000-0000-c000-000000000046";
+/// IUnknown as the WDK's `km/punknown.h` (PortCls, kernel-mode audio) spells it: `0xc0` two
+/// bytes late. Those drivers all compare against this one.
+pub const IUNKNOWN_KM: &str = "00000000-0000-0000-0000-c00000000046";
 pub const IDISPATCH: &str = "00020400-0000-0000-c000-000000000046";
 pub const IINSPECTABLE: &str = "af86e2e0-b12d-4c6a-9c5a-d7aa65101e90";
 

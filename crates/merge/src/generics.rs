@@ -302,7 +302,7 @@ fn identify(types: &Types, items: &mut Items) {
         named += (e.name_rank == rank::NONE) as u32;
         // (Headers' and proxies' names have no need of it.)
         if e.name_from.is_some() || e.name_rank == rank::NONE {
-            e.name_from = Some(NameEvidence { rule: BY_IID.into(), votes: 1, of: 1 });
+            e.name_from = Some(NameEvidence { rule: BY_IID.into(), votes: 1, of: 1, note: None });
         }
         if e.name != name {
             // Better than any other source.

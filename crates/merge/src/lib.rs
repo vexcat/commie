@@ -55,6 +55,14 @@ struct Facts {
     references: facts::references::ReferenceFacts,
 }
 
+/// (IID, name, why): names that override every other source.
+const MANUAL: &[(&str, &str, &str)] = &[(
+    commie_core::guid::IUNKNOWN_KM,
+    "IUnknown (kernel, punknown.h)",
+    "The WDK’s km/punknown.h, which PortCls and kernel-mode audio drivers use, defines IID_IUnknown with 0xc0 two bytes late: \
+     {00000000-0000-0000-0000-C00000000046} rather than COM’s {00000000-0000-0000-C000-000000000046}.",
+)];
+
 /// A strategy's document; nothing, if it wasn't run.
 fn read<T: DeserializeOwned + Default>(dir: &Path, file: &str) -> Result<T> {
     let p = dir.join(file);
@@ -452,7 +460,17 @@ fn merge(facts: &Facts, clock: &mut Clock) -> Catalog {
         e.propose(&name, rank::SYMBOLS);
         n.others.iter().for_each(|o| e.alias(o));
         if e.name == name {
-            e.name_from = Some(NameEvidence { rule: n.rule, votes: n.votes, of: n.of });
+            e.name_from = Some(NameEvidence { rule: n.rule, votes: n.votes, of: n.of, note: None });
+        }
+    }
+    // Names their own symbols get wrong, or that would pass for another interface's.
+    for &(g, name, note) in MANUAL {
+        if let Some(i) = items.interface(g) {
+            let e = &mut items.all[i];
+            e.propose(name, rank::DECLARED);
+            if e.name == name {
+                e.name_from = Some(NameEvidence { rule: "manual".into(), votes: 1, of: 1, note: Some(note.into()) });
+            }
         }
     }
     // Type libraries' names aren't always those that binaries use (`Recordset` / `IDAORecordsetW`).
@@ -512,7 +530,7 @@ mod tests {
             name: "IFoo".into(),
             guid: guid.map(String::from),
             headers: if guid.is_none() { vec![("um/foo.h".into(), 1)] } else { vec![] },
-            name_from: guid.map(|_| NameEvidence { rule: "symbol".into(), votes: 1, of: 1 }),
+            name_from: guid.map(|_| NameEvidence { rule: "symbol".into(), votes: 1, of: 1, note: None }),
             interface: Some(Interface { methods, slots, extent, shape, ..Default::default() }),
             ..Default::default()
         }
