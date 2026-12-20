@@ -132,19 +132,25 @@ pub fn headers(facts: &HeaderFacts, symbols: &GuidSymbolFacts, items: &mut Items
             inside.entry(bare).or_default().push(n);
         }
     }
-    for g in facts.guids.iter().filter(|g| g.kind == "guid") {
-        let Some(name) = g.name.strip_prefix("IID_").or_else(|| g.name.strip_prefix("DIID_")) else { continue };
+    // KS-style headers name the IID with a uuid'd struct instead (dmusicks.h's
+    // `DEFINE_GUIDSTRUCT("…", IID_IMXF)`).
+    let constants = facts.guids.iter().filter(|g| g.kind == "guid").map(|g| (&g.name, &g.guid));
+    let structs = facts.uuids.iter().filter(|u| u.tag == "struct").map(|u| (&u.name, &u.guid));
+    let mut iids: HashSet<(&str, &str)> = HashSet::new();
+    for (constant, guid) in constants.chain(structs) {
+        let Some(name) = constant.strip_prefix("IID_").or_else(|| constant.strip_prefix("DIID_")) else { continue };
         let name = match inside.get(name) {
             Some(n) if n.len() == 1 && !by_name.contains_key(name) => n[0].as_str(),
             _ => name,
         };
         let Some(&i) = by_name.get(name).filter(|&&i| items.all[i].guid.is_none()) else { continue };
-        if items.with_guid(&g.guid).iter().any(|&j| items.all[j].name == name) {
+        if items.with_guid(guid).iter().any(|&j| items.all[j].name == name) {
             continue;
         }
-        items.set_guid(i, &g.guid);
+        items.set_guid(i, guid);
         items.all[i].kind = Some(Kind::Interface);
-        items.all[i].alias(&g.name);
+        items.all[i].alias(constant);
+        iids.insert((constant.as_str(), guid.as_str()));
     }
 
     // Some headers only declare the constant (`EXTERN_C const IID IID_ITextServices;`): its
@@ -174,7 +180,7 @@ pub fn headers(facts: &HeaderFacts, symbols: &GuidSymbolFacts, items: &mut Items
     let vtypes: HashSet<(&str, Option<&str>)> = facts.types.iter().map(|t| (t.name.as_str(), t.guid.as_deref())).collect();
     for u in &facts.uuids {
         // Templates that merely inherit a uuid (WRL's AggregateType<Class, IFoo>) are nothing.
-        if vtypes.contains(&(u.name.as_str(), Some(u.guid.as_str()))) || vtypes.contains(&(u.name.as_str(), None)) || u.name.contains('<') {
+        if vtypes.contains(&(u.name.as_str(), Some(u.guid.as_str()))) || vtypes.contains(&(u.name.as_str(), None)) || u.name.contains('<') || iids.contains(&(u.name.as_str(), u.guid.as_str())) {
             continue;
         }
         // MIDL declares coclasses as `class DECLSPEC_UUID(...) X;`; a uuid'd `struct` without
@@ -397,6 +403,7 @@ pub fn fold_iids(items: &mut Items) {
 mod tests {
     use super::*;
     use commie_facts::guidsymbols::GuidSymbolFile;
+    use commie_facts::headers::UuidOf;
 
     #[test]
     fn iid_constants() {
@@ -505,5 +512,13 @@ mod tests {
         super::headers(&headers, &GuidSymbolFacts::default(), &mut items);
         let guids: Vec<_> = items.all.iter().map(|e| e.guid.as_deref()).collect();
         assert_eq!(guids, [Some("1"), Some("1"), None, None]);
+
+        // KS-style: `DEFINE_GUIDSTRUCT("…", IID_IMXF)` is a uuid'd struct, and no item of its own.
+        let uuid = |name: &str, guid: &str| UuidOf { name: name.into(), guid: guid.into(), tag: "struct".into() };
+        let headers = HeaderFacts { types: vec![ty("IMXF")], uuids: vec![uuid("IID_IMXF", "3"), uuid("KSNAME_Filter", "4")], ..Default::default() };
+        let mut items = Items::default();
+        super::headers(&headers, &GuidSymbolFacts::default(), &mut items);
+        let got: Vec<_> = items.all.iter().map(|e| (e.name.as_str(), e.guid.as_deref())).collect();
+        assert_eq!(got, [("IMXF", Some("3")), ("KSNAME_Filter", Some("4"))]);
     }
 }

@@ -9,7 +9,7 @@
 //!   if some class has the interface alone at an offset of its own (only the primary vftable
 //!   carries a class's own functions).
 //! * **Interfaces at the same offset** of a class share a vtable, so a shorter one of known
-//!   length is a base.
+//!   length is a base. The length may be another reconstruction's (see `shapes`).
 //!
 //! [`calibrate`] runs the same inference on interfaces that headers declare, and compares.
 use crate::catalog::{Extent, Interface, Method, Named, Param, Ref, Shape, Typed};
@@ -21,28 +21,19 @@ use commie_facts::proxy::{PIface, PParam, ProxyFacts};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// The best proxy record of an interface, and its base if one is in the same file.
+/// The best proxy record of an interface.
 #[derive(Clone, Copy)]
 pub struct Proxied<'a> {
     pub iface: &'a PIface,
-    /// The longest other interface whose procedures are a prefix of its.
-    pub prefix: Option<&'a str>,
 }
 
 /// The record with the most methods (then a name) describes an IID.
 pub fn proxied(facts: &ProxyFacts) -> HashMap<&str, Proxied<'_>> {
     let mut out: HashMap<&str, Proxied> = HashMap::new();
     for f in &facts.files {
-        let formats = |i: &PIface| -> Vec<Option<u64>> { i.procs.iter().map(|p| p.as_ref().map(|p| p.fmt)).collect() };
-        let fmts: Vec<Vec<Option<u64>>> = f.interfaces.iter().map(formats).collect();
-        for (a, i) in f.interfaces.iter().enumerate() {
-            // (Interfaces are in IDL-file groups; format strings aren't shared between them.)
-            let prefix = (0..fmts.len())
-                .filter(|&b| !fmts[b].is_empty() && fmts[b].len() < fmts[a].len() && fmts[b].iter().all(Option::is_some) && fmts[a].starts_with(&fmts[b]))
-                .fold(None, |best: Option<usize>, b| if best.is_none_or(|x| fmts[x].len() < fmts[b].len()) { Some(b) } else { best })
-                .map(|b| f.interfaces[b].iid.as_str());
+        for i in &f.interfaces {
             let score = |i: &PIface| (i.methods, i.name.is_some(), i.procs.iter().flatten().count());
-            let p = Proxied { iface: i, prefix };
+            let p = Proxied { iface: i };
             out.entry(&i.iid).and_modify(|o| if score(i) > score(o.iface) { *o = p }).or_insert(p);
         }
     }
@@ -133,6 +124,11 @@ pub struct Known<'a> {
     pub winrt: &'a HashSet<String>,
     /// `BaseInterface` registrations.
     pub registered_base: &'a HashMap<String, String>,
+    /// Interfaces whose whole vtable is known: declared by headers or metadata, which declare
+    /// their bases too. (Not by type libraries alone, nor counted by proxies.)
+    pub complete: &'a HashSet<String>,
+    /// Interfaces whose length is only an upper bound, from the vftables that implement them.
+    pub bounded: &'a HashSet<String>,
 }
 
 /// Same parameter count, and the same pointer depth wherever the wire type is a scalar.
@@ -175,8 +171,28 @@ pub fn infer(iid: &str, proxy: Option<&Proxied>, pairs: &[Pairing], known: &Know
     for g in pairs.iter().flat_map(|v| &v.with).filter(|g| len(g).is_some_and(|l| l > 3 && l < n)) {
         *with.entry(g).or_default() += 1;
     }
-    let shared = with.into_iter().filter(|(_, c)| c * 2 > pairs.len()).map(|(g, c)| (len(g).unwrap(), c, g)).max();
-    let prefix = proxy.and_then(|p| p.prefix).and_then(|g| Some((len(g)?, 0, g)));
+    // Interfaces at one place are prefixes of one vtable: the shorter is a base of the longer. A
+    // complete one's place in the chain is known: the others there are its bases, or derive from
+    // it. A bound below this one's is too: some vftable that has the base, and is shorter than all
+    // of this one's, doesn't have this one, which every vftable of its descendants would. But a
+    // length from a type library or a proxy says neither: if an incomplete interface there is as
+    // long, either may derive from the other (IUIAutomation3 to 6 around IUIAutomation2, all on
+    // one vftable of 82 slots, with the 81 that a type library gives IUIAutomation7). Unless a
+    // complete one there, from the base's length to this one's bound, is as long as those: then
+    // they are its prefixes, or derive from it.
+    let placed = |b: &str| {
+        let l = len(b).unwrap();
+        known.complete.contains(b)
+            || known.bounded.contains(b)
+            || pairs.iter().filter(|v| v.with.contains(&b)).all(|v| {
+                let covered = v.with.iter().filter(|c| known.complete.contains(**c)).filter_map(|c| known.len.get(*c).copied()).filter(|&d| d >= l && d <= n).max();
+                // (An exact length that this one's bound doesn't exceed is a descendant's.)
+                let blocker = |c: &&&str| **c != b && !known.complete.contains(**c);
+                let lengths = v.with.iter().filter(blocker).filter_map(|c| Some((known.len.get(*c).copied()?, known.bounded.contains(*c))));
+                lengths.filter(|&(m, bound)| bound || m < n).all(|(m, _)| m < l || covered.is_some_and(|d| m <= d))
+            })
+    };
+    let shared = with.into_iter().filter(|(g, c)| c * 2 > pairs.len() && placed(g)).map(|(g, c)| (len(g).unwrap(), c, g)).max();
     let delegated = p.and_then(|p| p.delegated.as_deref());
     let names = |k: usize| pairs.iter().filter_map(move |v| method_of(v.slots.get(k).copied()??)).map(|m| m.0);
     // Slots from 3 on hold these methods: at least `least` named so, and none otherwise.
@@ -190,7 +206,6 @@ pub fn infer(iid: &str, proxy: Option<&Proxied>, pairs: &[Pairing], known: &Know
     let mut base = match delegated {
         Some(d) if shared.is_none_or(|s| len(d).is_none_or(|l| l >= s.0)) => d,
         _ => shared
-            .max(prefix)
             .map(|x| x.2)
             .or_else(|| known.registered_base.get(iid).map(String::as_str).filter(|g| len(g).is_some_and(|l| l < n)))
             .unwrap_or(if kernel { IUNKNOWN_KM } else { IUNKNOWN }),
@@ -284,6 +299,14 @@ pub fn infer(iid: &str, proxy: Option<&Proxied>, pairs: &[Pairing], known: &Know
     })
 }
 
+/// Whether a base that only reconstructions describe is the prefix it seems: below `upto`, it
+/// names every slot that `own` (the interface inferred without it) names, and the same. Its votes
+/// may come from vftables unlike these (IDXGIAdapterInternal's slot 4), or be split where these
+/// agree (DWriteCore's IFontFaceReference).
+pub fn agrees(own: &Interface, upto: u32, named: impl Fn(u32) -> Option<String>) -> bool {
+    own.methods.iter().filter(|m| m.slot < upto && !m.name.is_empty()).all(|m| named(m.slot).is_some_and(|n| n.eq_ignore_ascii_case(&m.name)))
+}
+
 /// How often the inference is right, on interfaces that are declared.
 #[derive(Default)]
 pub struct Score {
@@ -352,6 +375,82 @@ pub fn calibrate(declared: &[Declared], proxies: &HashMap<&str, Proxied>, pairs:
             s[6],
         );
     }
+
+    // Interfaces whose base nothing declares or counts, but that implementations give a length.
+    // A base's own ancestor is a shorter prefix of the same vtable: right, if not as precise.
+    let roots = [IUNKNOWN, IUNKNOWN_KM, IDISPATCH, IINSPECTABLE];
+    let hidden: HashSet<&str> = declared.iter().map(|d| d.0.as_str()).filter(|g| !roots.iter().any(|r| r == g) && !proxies.contains_key(g)).collect();
+    let without: HashMap<String, usize> = known.len.iter().filter(|(g, _)| !hidden.contains(g.as_str())).map(|(g, l)| (g.clone(), *l)).collect();
+    let of = |g: &str| pairs.get(g).map(Vec::as_slice).unwrap_or(&[]);
+    let mut len = without.clone();
+    // The second round knows what the first reconstructs: the hidden bases, and what nothing
+    // declares (marker IIDs too, bounded by the vftables that answer them).
+    let complete: HashSet<String> = known.complete.iter().filter(|g| !hidden.contains(g.as_str())).cloned().collect();
+    let first_round = Known { len: &without, complete: &complete, ..*known };
+    let unknown = pairs.keys().copied().filter(|g| !known.len.contains_key(*g));
+    let first: HashMap<&str, Interface> = hidden.iter().copied().chain(unknown).filter_map(|g| Some((g, infer(g, None, of(g), &first_round)?))).collect();
+    len.extend(first.iter().map(|(g, f)| (g.to_string(), f.slots as usize)));
+    let bounded: HashSet<String> = first.keys().map(|g| g.to_string()).collect();
+    let declares: HashMap<&str, &Declared> = declared.iter().map(|d| (d.0.as_str(), d)).collect();
+    let declared_name = |g: &str, slot: u32| declares.get(g).and_then(|d| d.2.get(slot as usize)).map(|n| n.0.clone());
+    // A slot's name in a base: a reconstructed one's own vote, else what its known base declares.
+    let named = |b: &str, slot: u32| match first.get(b).and_then(|f| f.methods.iter().find(|m| m.slot == slot)) {
+        Some(m) => Some(m.name.clone()).filter(|n| !n.is_empty()),
+        None => declared_name(b, slot),
+    };
+    let base_of: HashMap<&str, &str> = declared.iter().filter_map(|d| Some((d.0.as_str(), d.1.as_deref()?))).collect();
+    fn is_ancestor<'a>(base_of: &HashMap<&'a str, &'a str>, mut g: &'a str, of: &str) -> bool {
+        for _ in 0..32 {
+            match base_of.get(g) {
+                Some(&b) if b == of => return true,
+                Some(&b) => g = b,
+                None => return false,
+            }
+        }
+        false
+    }
+    // With the first round's lengths only, and with every length (where the base agrees).
+    let mut bases = [[0; 4]; 2];
+    let mut slots = [[0; 3]; 2];
+    for (g, base, methods) in declared {
+        let Some(b) = base.as_deref().filter(|b| hidden.contains(b)) else { continue };
+        let (Some(own), Some(two)) = (infer(g, None, of(g), &first_round), infer(g, None, of(g), &Known { len: &len, bounded: &bounded, ..first_round })) else { continue };
+        let new = two.bases[0].guid.clone().filter(|b| first.contains_key(b.as_str()));
+        // (The first round's base is among the new one's.)
+        let refines = |mut b: String| {
+            while Some(&b) != own.bases[0].guid.as_ref() {
+                let Some(next) = first.get(b.as_str()).and_then(|f| f.bases.first()?.guid.clone()) else { return false };
+                b = next;
+            }
+            true
+        };
+        let agreed = new.as_ref().is_none_or(|b| refines(b.clone()) && agrees(&own, len[b] as u32, |s| named(b, s)));
+        for (k, i) in [&own, if agreed { &two } else { &own }].into_iter().enumerate() {
+            let got = i.bases[0].guid.as_deref().unwrap_or_default();
+            bases[k][match got {
+                _ if got == b => 0,
+                _ if roots.contains(&got) => 3,
+                _ if is_ancestor(&base_of, b, got) => 1,
+                _ => 2,
+            }] += 1;
+            for slot in 3..i.slots.min(methods.len() as u32) {
+                let name = match i.methods.iter().find(|m| m.slot == slot) {
+                    Some(m) => Some(m.name.clone()).filter(|n| !n.is_empty()),
+                    None => named(got, slot),
+                };
+                slots[k][match name {
+                    Some(n) if n.eq_ignore_ascii_case(&methods[slot as usize].0) || n.starts_with('~') => 0,
+                    Some(_) => 1,
+                    None => 2,
+                }] += 1;
+            }
+        }
+    }
+    for (k, what) in ["first round", "second round"].iter().enumerate() {
+        let [r, a, w, n] = bases[k];
+        let [sr, sw, su] = slots[k];
+        eprintln!("calibration (bases only reconstructed, {what}): base {r} right, {a} its ancestor, {w} wrong, {n} IUnknown or the like; slots named right {sr}, wrong {sw}, not named {su}");
+    }
 }
 
 #[cfg(test)]
@@ -370,7 +469,7 @@ mod tests {
     #[test]
     fn from_vftables() {
         let len = HashMap::from([(IUNKNOWN.to_string(), 3), (BASE.to_string(), 4)]);
-        let known = Known { macros: &HashSet::new(), winrt: &HashSet::new(), len: &len, registered_base: &HashMap::new() };
+        let known = Known { macros: &HashSet::new(), winrt: &HashSet::new(), len: &len, registered_base: &HashMap::new(), complete: &HashSet::new(), bounded: &HashSet::new() };
         let a = "?Open@C@@UEAAJPEBG@Z";
         let b = "?Close@C@@UEAAXXZ";
         // The second class has a virtual function of its own after the interface's.
@@ -383,15 +482,60 @@ mod tests {
         assert_eq!(i.methods[0].ret.as_deref(), Some("HRESULT"));
     }
 
+    /// A base whose length a type library or a proxy gives is taken only where no other incomplete
+    /// interface in the same place is as long, or a complete one covers those.
+    #[test]
+    fn placed_bases() {
+        const LONG: &str = "11111111-2222-4333-8444-777777777777";
+        const LONGER: &str = "11111111-2222-4333-8444-888888888888";
+        const COVER: &str = "11111111-2222-4333-8444-999999999999";
+        let len = HashMap::from([(IUNKNOWN.to_string(), 3), (BASE.to_string(), 7), (LONG.to_string(), 10), (LONGER.to_string(), 11), (COVER.to_string(), 11)]);
+        let own: Vec<&str> = vec!["?F@C@@UEAAXXZ"; 8];
+        let base = |complete: &[&str], bounded: &[&str], with: &[&str]| {
+            let complete = complete.iter().map(|g| g.to_string()).collect();
+            let bounded = bounded.iter().map(|g| g.to_string()).collect();
+            let known = Known { macros: &HashSet::new(), winrt: &HashSet::new(), len: &len, registered_base: &HashMap::new(), complete: &complete, bounded: &bounded };
+            infer(IID, None, &[vft(&own, false, with)], &known).unwrap().bases[0].guid.clone().unwrap()
+        };
+        // IAllocatorMXF with IMXF, declared or reconstructed, whatever else is there.
+        assert_eq!(base(&[IUNKNOWN, BASE], &[LONGER], &[IUNKNOWN, BASE, LONGER]), BASE);
+        assert_eq!(base(&[IUNKNOWN], &[BASE, LONGER], &[IUNKNOWN, BASE, LONGER]), BASE);
+        // IUIAutomation2 with IUIAutomation7 from a type library (shorter than the vftable), and
+        // descendants that the vftable bounds (as long as this one).
+        assert_eq!(base(&[IUNKNOWN], &[LONGER], &[IUNKNOWN, LONG, LONGER]), IUNKNOWN);
+        assert_eq!(base(&[IUNKNOWN], &[], &[IUNKNOWN, LONG]), LONG);
+        // Exact lengths beyond this one's are its descendants': IWscAVStatus3 and 4 around
+        // IWscAVStatus2, with IWscAVStatus.
+        const LONGEST: &str = "11111111-2222-4333-8444-aaaaaaaaaaaa";
+        let len = HashMap::from([(IUNKNOWN.to_string(), 3), (BASE.to_string(), 7), (LONGEST.to_string(), 13)]);
+        let known = Known { macros: &HashSet::new(), winrt: &HashSet::new(), len: &len, registered_base: &HashMap::new(), complete: &HashSet::from([IUNKNOWN.to_string()]), bounded: &HashSet::new() };
+        assert_eq!(infer(IID, None, &[vft(&own, false, &[IUNKNOWN, BASE, LONGEST])], &known).unwrap().bases[0].guid.as_deref(), Some(BASE));
+        // A header's IUIAutomation7 would be complete: this one is its base, or derives from it.
+        assert_eq!(base(&[IUNKNOWN, LONG], &[LONGER], &[IUNKNOWN, LONG, LONGER]), LONG);
+        // A complete vtable as long as the others there puts them in a known chain.
+        assert_eq!(base(&[IUNKNOWN, COVER], &[LONGER], &[IUNKNOWN, BASE, LONGER, COVER]), BASE);
+    }
+
     /// However many C++/WinRT implementations there are, one that has the types knows better.
     #[test]
     fn erased_types() {
-        let known = Known { macros: &HashSet::new(), winrt: &HashSet::new(), len: &HashMap::new(), registered_base: &HashMap::new() };
+        let known = Known { macros: &HashSet::new(), winrt: &HashSet::new(), len: &HashMap::new(), registered_base: &HashMap::new(), complete: &HashSet::new(), bounded: &HashSet::new() };
         let erased = "?Put@?$produce@UC@@UIFoo@@@impl@winrt@@UEAAHPEAX@Z";
         let typed = "?Put@C@@UEAAJPEAUIBar@@@Z";
         let param = |fs: &[&str]| infer(IID, None, &fs.iter().map(|f| vft(&[f], true, &[])).collect::<Vec<_>>(), &known).unwrap().methods[0].params[0].ty.clone();
         assert_eq!(param(&[erased, erased, typed]), "IBar*");
         assert_eq!(param(&[erased, erased]), "void*");
+    }
+
+    /// A reconstructed base must name what the interface's own vftables name, the same way.
+    #[test]
+    fn base_agrees() {
+        let m = |slot, name: &str| Method { slot, name: name.into(), ..Default::default() };
+        let own = Interface { methods: vec![m(3, "GetUMDDeviceSize"), m(4, "LoadUMD"), m(5, ""), m(6, "Own")], slots: 7, ..Default::default() };
+        let base = |names: &'static [&'static str]| move |s: u32| names.get(s as usize - 3).filter(|n| !n.is_empty()).map(|n| n.to_string());
+        assert!(agrees(&own, 6, base(&["getumddevicesize", "LoadUMD", "Other"])));
+        assert!(!agrees(&own, 5, base(&["GetUMDDeviceSize", "SetDeleteNotifier"])));
+        assert!(!agrees(&own, 5, base(&["GetUMDDeviceSize", ""])));
     }
 
     #[test]

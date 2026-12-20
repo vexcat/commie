@@ -149,7 +149,7 @@ compilation (`base_guids`). `aw_macros` lists the names that headers `#define` t
 The WDK's `km/` and `shared/` (as `wdk/km/…`, `wdk/shared/…`), compiled the same way but as drivers are: `/kernel`,
 the WDK's kernel CRT, and `ntddk.h` (or `ntifs.h`) instead of `windows.h`. This is PortCls (`IResourceList`, `IPort`,
 the miniports), DirectMusic's and DRM's kernel interfaces, KS's kernel COM and `stdunk.h`'s `CUnknown`. They are
-declared without uuids: their IIDs are `IID_` constants. It is a document of its own, `kernel-headers.json`, because
+declared without uuids: their IIDs are `IID_` constants (DirectMusic's are `DEFINE_GUIDSTRUCT`s). It is a document of its own, `kernel-headers.json`, because
 `km/punknown.h` declares an `IUnknown` and `IID_IUnknown` of its own (with `0xc0` two bytes late), which are
 another interface of the same names. 145 of 235 headers compile, and all 7 that declare interfaces in kernel mode.
 
@@ -303,7 +303,7 @@ references are links.
 |---|---|
 | headers, metadata | everything they declare; metadata's projected types and parameter names win. A name in a header means what the same document (SDK and user-mode WDK, or kernel-mode WDK) declares |
 | type libraries | parameter names, flags, DISPIDs, help strings, coclasses' interfaces; whole types no header has. Registered names win over theirs if they are the same but qualified (`System.Random`). A library may carry an older version, so its methods must match by slot, name and parameter count |
-| proxies | exact method counts, parameter directions, MIDL's interface names, bases within a file |
+| proxies | exact method counts, parameter directions, MIDL's interface names, bases they delegate to |
 | registry | names where nothing better is known. Nothing else: `NumMethods` and the like are often wrong |
 | symbols near a GUID | interface names, by patterns that prove right elsewhere |
 | implementing classes | method names and C++ types, by vote; an upper bound on length |
@@ -323,7 +323,8 @@ methods this way. Headers, proxies and implementations have names for 15,339 of 
 **Registrations are kept verbatim**, on the object they are about: an object's keys, its ProgIDs',
 its AppID's executables', its WinRT server's. The 64- and 32-bit copies of the same keys are one row.
 
-**IIDs of declared interfaces** come from `__declspec(uuid)`, else from an `IID_IFoo` constant in the headers.
+**IIDs of declared interfaces** come from `__declspec(uuid)`, else from an `IID_IFoo` constant in the headers
+(`DEFINE_GUID`, or KS's `DEFINE_GUIDSTRUCT`).
 Where a header only declares the constant (`ITextServices`), its value is the one that binaries' symbols
 of that name have, if they all agree. If they don't, each IID whose reconstructed vtable fits the declaration
 gets it: both of `ITextHost`'s (RichEdit's, and an older one that DirectUI and Explorer still use), but of
@@ -365,8 +366,34 @@ interfaces in 96% of cases. Objects answer less where the class's answer depends
 * **Length:** the proxy's count; else the shortest implementing vftable. That is likely exact if some
   class has the interface alone at a non-zero offset (only the primary vftable carries a class's own
   virtual functions), else an upper bound.
-* **Base:** the proxy's, or the longest interface that most classes have at the same offset; IInspectable and
-  IDispatch also by their methods.
+* **Base:** the one the proxy delegates to, or the longest interface that most classes have at the same offset;
+  IInspectable and IDispatch also by their methods. Interfaces at one offset share a vtable, so the shorter is a prefix of the
+  longer. Lengths don't depend on bases, so a second round knows every length, if only as an upper bound
+  from vftables, and can take a reconstructed interface as the base (`IBitmapLock` from `IPixelFormat`). Only if
+  it refines the first round's base (that one is among its own), and names every slot below its length that the
+  interface's own vftables name, the same way. An upper bound may be too long, and then its last slots are named
+  after other methods of its implementers (`IDXGIAdapterInternal`'s slot 4); a base with more implementers may
+  leave unnamed what these agree on. Where the two always share their vftables, their lengths are the same and
+  neither is taken.
+
+  Whether a shorter interface there is a base, or a descendant that a class's own virtual functions make look
+  shorter, depends on where its length comes from:
+  * **Complete** (headers, metadata, which declare the bases too): its place in the chain is known. The others
+    there are its bases, or derive from it.
+  * **An upper bound** from its own vftables, below this one's: one of them, shorter than all of this one's,
+    doesn't have this one, which every vftable of a descendant would.
+  * **A type library's or a proxy's count** says neither. It is taken only if no other incomplete interface
+    there is as long, unless a complete one there, from its length to this one's bound, is as long as those (then
+    they are its prefixes, or derive from it). A type library gives `IUIAutomation7` 81 slots, and alone it would
+    be the base of `IUIAutomation2`, whose only vftable has 82; but `IUIAutomation3` to `6` are there too, as
+    long. A count that this one's bound doesn't exceed is a descendant's, and doesn't stand in the way (`IWscAVStatus3` and `4`
+    around `IWscAVStatus2`, with `IWscAVStatus`).
+
+  A proxy file doesn't say which interfaces derive from which: one whose procedures begin another's may be its
+  base, or only have methods of the same signatures, since MIDL shares a format string between them. In proxies
+  that merge many IDL files (`actxprxy.dll`) there are many such: 14 interfaces would be `IFrameWorkItem`'s base. So
+  this isn't used. Of the interfaces that headers declare, where only one is longest, it is their base 202 times
+  in 242, but 19 times in 53 where it adds one method.
 * **Methods** are named when over two thirds of the implementing functions agree. A function in several slots, or
   whose signature doesn't fit the NDR procedure, was folded with another and doesn't vote. Types
   are the implementation's, spelled as headers would; else the wire's. C++/WinRT's
@@ -377,10 +404,23 @@ right. With build 26300 and SDK 10.0.28000:
 
 | | With a proxy | Implementations only |
 |---|---|---|
-| Length | 99.96% | 98.84% where likely exact; upper bounds are exact 83.14% of the time |
-| Base | 99.01% | 95.58% |
-| Method names | 99.97% | 99.84% |
-| C++ parameter types | 97.89% | 97.98% |
+| Length | 99.96% | 98.77% where likely exact; upper bounds are exact 83.23% of the time |
+| Base | 98.76% | 95.50% |
+| Method names | 99.97% | 99.83% |
+| C++ parameter types | 97.92% | 97.97% |
+
+For the second round, the same is done with the lengths of bases that nothing counts (1,247 interfaces) replaced by
+reconstructed ones, as are those of what nothing declares (which may stand in their way), and every slot of the
+vtable compared, its bases' included:
+
+| | Base right | Its ancestor | Another | IUnknown or the like | Slots named right | Named wrong | Not named |
+|---|---|---|---|---|---|---|---|
+| First round | 0 | 6 | 8 | 1,233 | 23,442 | 113 | 3,355 |
+| Second round | 302 | 66 | 7 | 872 | 24,281 | 129 | 2,500 |
+
+Without the conditions on names it would take 528 right bases, but name fewer slots right and more wrong than the
+first round. Without the one on type libraries' and proxies' counts, 12 bases would be wrong, and 332 slots fewer
+named right.
 
 ## Site
 

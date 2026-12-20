@@ -247,14 +247,65 @@ fn shapes(items: &mut [Item], files: &[classes::File], proxies: &HashMap<&str, P
     let pairs = reconstruct::pairings(files, &len, &named);
     let is_winrt = |e: &Item| e.name.split_once('.').is_some() && interface_like(unqualified(&e.name)) && !unqualified(&e.name).ends_with("Handler");
     let winrt: HashSet<String> = ids.iter().filter(|(_, i)| is_winrt(&items[**i as usize])).map(|(g, _)| g.clone()).collect();
-    let known = Known { macros, winrt: &winrt, len: &len, registered_base: &hints.bases };
+    let complete: HashSet<String> = ids
+        .iter()
+        .filter(|(_, i)| {
+            let e = &items[**i as usize];
+            e.interface.as_ref().is_some_and(|f| f.shape == Shape::Declared) && (!e.headers.is_empty() || e.winrt.is_some())
+        })
+        .map(|(g, _)| g.clone())
+        .collect();
+    let exact = HashSet::new();
+    let known = Known { macros, winrt: &winrt, len: &len, registered_base: &hints.bases, complete: &complete, bounded: &exact };
     reconstruct::calibrate(&declared, proxies, &pairs, &known);
 
     let mut todo: Vec<(&String, u32)> = ids.iter().map(|(g, i)| (g, *i)).filter(|(_, i)| items[*i as usize].interface.is_none()).collect();
     todo.sort();
-    let made: Vec<(u32, Interface)> = todo
-        .par_iter()
-        .filter_map(|(g, i)| Some((*i, reconstruct::infer(g, proxies.get(g.as_str()), pairs.get(g.as_str()).map(Vec::as_slice).unwrap_or(&[]), &known)?)))
+    let infer_all = |known: &Known| -> Vec<(u32, Interface)> {
+        todo.par_iter().filter_map(|(g, i)| Some((*i, reconstruct::infer(g, proxies.get(g.as_str()), pairs.get(g.as_str()).map(Vec::as_slice).unwrap_or(&[]), known)?))).collect()
+    };
+    // A length doesn't depend on the base, so once every length is known (if only as an upper
+    // bound), interfaces that share a vtable with a reconstructed one can derive from it:
+    // IAllocatorMXF from IMXF, if no header said so.
+    let mut len = len.clone();
+    let round1 = infer_all(&known);
+    for (i, f) in &round1 {
+        len.entry(items[*i as usize].guid.clone().unwrap()).or_insert(f.slots as usize);
+    }
+    // (Proxies count exactly.)
+    let bounded: HashSet<String> = round1.iter().filter(|(_, f)| f.shape == Shape::Implementations).map(|(i, _)| items[*i as usize].guid.clone().unwrap()).filter(|g| !known.len.contains_key(g)).collect();
+    let first: HashMap<String, &Interface> = round1.iter().map(|(i, f)| (items[*i as usize].guid.clone().unwrap(), f)).collect();
+    // A slot's name, as the first round gives it: the interface's own vote, else its base's.
+    let named = |mut g: String, slot: u32| -> Option<String> {
+        for _ in 0..64 {
+            let Some(f) = first.get(&g) else {
+                let (_, m) = catalog::vtable(items, *ids.get(&g)?).into_iter().find(|(_, m)| m.slot == slot)?;
+                return Some(m.name.clone()).filter(|n| !n.is_empty());
+            };
+            match f.methods.iter().find(|m| m.slot == slot) {
+                Some(m) => return Some(m.name.clone()).filter(|n| !n.is_empty()),
+                None => g = f.bases.first()?.guid.clone()?,
+            }
+        }
+        None
+    };
+    let made: Vec<(u32, Interface)> = infer_all(&Known { len: &len, bounded: &bounded, ..known })
+        .into_iter()
+        .map(|(i, f)| {
+            let own = first[items[i as usize].guid.as_ref().unwrap()];
+            // It refines the first round's base: that one is among its bases.
+            let refines = |mut b: String| {
+                while Some(&b) != own.bases[0].guid.as_ref() {
+                    let Some(next) = first.get(&b).and_then(|f| f.bases.first()?.guid.clone()) else { return false };
+                    b = next;
+                }
+                true
+            };
+            match f.bases[0].guid.clone() {
+                Some(b) if first.contains_key(&b) && !(refines(b.clone()) && reconstruct::agrees(own, len[&b] as u32, |s| named(b.clone(), s))) => (i, own.clone()),
+                _ => (i, f),
+            }
+        })
         .collect();
     let mut links = Vec::new();
     let mut counts: HashMap<(Shape, Extent), usize> = HashMap::new();
