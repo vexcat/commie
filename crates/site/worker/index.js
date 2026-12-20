@@ -5,6 +5,7 @@
 // Worker version, but not by host: nothing here may depend on the request's host. A deployment
 // (which is also how data changes) starts with an empty cache, so anything may stay in it for long.
 import { normGuid, reader, urlOf } from '../web/common.js';
+import { declarable, implementationInterfaces, makeHeader } from './headers.js';
 import { choicePage, guidPage, homePage, implementationPage, missingPage, shell, winrtPage } from './render.js';
 
 const EDGE_SECONDS = 30 * 24 * 3600;
@@ -60,6 +61,36 @@ async function route(url, data) {
   return missingPage();
 }
 
+// ?header=c or ?header=cpp on the page of a GUID or of an implementation: a header declaring its
+// interfaces (see headers.js). null if there isn't one.
+async function header(url, data) {
+  const lang = url.searchParams.get('header');
+  if (lang !== 'c' && lang !== 'cpp') return null;
+  let path;
+  try {
+    path = decodeURIComponent(url.pathname);
+  } catch {
+    return null;
+  }
+  const { url: origin } = await data.meta();
+  const link = origin ? origin + url.pathname : url.pathname;
+  let m;
+  if ((m = path.match(/^\/g\/([0-9a-f-]{36})$/))) {
+    const hit = (await data.byGuid(m[1])).find(([g]) => g === m[1]);
+    const es = hit ? (await Promise.all(hit[1].map(data.entity))).filter(declarable) : [];
+    return es.length ? makeHeader(lang, [es.map(e => e.name).join(', '), link], es, data) : null;
+  }
+  if ((m = path.match(/^\/impl\/(.+)\/([^/]+)$/i))) {
+    const id = await data.byPlace(m[1].toLowerCase().replace(/%/g, '').replace(/\\/g, '/'), m[2].toLowerCase());
+    if (id === null) return null;
+    const e = await data.entity(id);
+    const { es, notes } = await implementationInterfaces(e, data);
+    const title = [`${e.name} (${e.file.split('\\').pop()}): the interfaces it answers`, link];
+    return es.length ? makeHeader(lang, title, es, data, notes) : null;
+  }
+  return null;
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -75,6 +106,12 @@ export default {
     }
     try {
       const data = reader(path => env.ASSETS.fetch(new Request(new URL('/data/' + path, url))));
+      if (url.searchParams.has('header')) {
+        const h = await header(url, data);
+        if (!h) return new Response('No interfaces to declare.\n', { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=60' } });
+        return new Response(h.text, { headers: { ...headers(3600), 'Content-Type': 'text/plain; charset=utf-8',
+          'Content-Disposition': `inline; filename="${h.name}"`, 'X-Robots-Tag': 'noindex' } });
+      }
       const page = await route(url, data);
       if (page.redirect) return new Response(null, { status: 301, headers: { ...headers(3600), Location: page.redirect } });
       const status = page.status || 200;

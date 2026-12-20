@@ -101,6 +101,7 @@ pub fn headers(facts: &HeaderFacts, symbols: &GuidSymbolFacts, items: &mut Items
                 name: method_name(&m.name),
                 ret: Some(clean_type(&m.ret)),
                 params: m.params.iter().map(|p| Param { ty: clean_type(p), ..Default::default() }).collect(),
+                returns_struct: m.returns_struct,
                 ..Default::default()
             })
             .collect();

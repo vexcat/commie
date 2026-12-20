@@ -282,6 +282,10 @@ pub struct Method {
     /// The slot belongs to the base, whose own methods aren't known.
     #[serde(default, skip_serializing_if = "is_false")]
     pub inherited: bool,
+    /// It returns a struct or union by value, which MSVC returns through a pointer that callers pass
+    /// after `this` (as C has to declare it). Only declarations say.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub returns_struct: bool,
 }
 
 /// What a method's name rests on.

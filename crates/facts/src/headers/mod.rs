@@ -76,6 +76,9 @@ pub struct VMethod {
     pub offset: u32,
     pub ret: String,
     pub params: Vec<String>,
+    /// It returns a struct or union by value, which MSVC returns through a pointer that callers pass.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub returns_struct: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

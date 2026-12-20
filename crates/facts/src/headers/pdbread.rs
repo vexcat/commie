@@ -114,6 +114,18 @@ impl<'a> Types<'a> {
         }
     }
 
+    /// A struct or union (const or not), not a pointer to one.
+    fn is_aggregate(&self, mut i: TypeIndex) -> bool {
+        for _ in 0..4 {
+            match self.parse(i) {
+                Some(TypeData::Modifier(m)) => i = m.underlying_type,
+                Some(TypeData::Class(_) | TypeData::Union(_)) => return true,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     pub fn args(&self, i: TypeIndex, depth: u32) -> Vec<String> {
         match self.parse(i) {
             Some(TypeData::ArgumentList(a)) => a.arguments.iter().map(|&t| self.name(t, depth)).collect(),
@@ -277,11 +289,11 @@ pub fn read_pdb(pdb_path: &Path) -> Result<PdbContents> {
 }
 
 fn method(types: &Types, name: String, off: u32, mt: TypeIndex) -> VMethod {
-    let (ret, params) = match types.parse(mt) {
-        Some(TypeData::MemberFunction(f)) => (types.name(f.return_type, 0), types.args(f.argument_list, 0)),
-        _ => ("?".into(), vec![]),
+    let (ret, params, returns_struct) = match types.parse(mt) {
+        Some(TypeData::MemberFunction(f)) => (types.name(f.return_type, 0), types.args(f.argument_list, 0), types.is_aggregate(f.return_type)),
+        _ => ("?".into(), vec![], false),
     };
-    VMethod { name, offset: off, ret, params }
+    VMethod { name, offset: off, ret, params, returns_struct }
 }
 
 /// Resolve GUID-typed data symbols against the image bytes.

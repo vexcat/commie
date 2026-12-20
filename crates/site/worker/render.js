@@ -1,5 +1,6 @@
 // HTML of the pages: one item's, a shared GUID's, an implementation's, the home page. Records: see ../src/pages.rs.
 import { esc, renderResults, urlOf } from '../web/common.js';
+import { declarable } from './headers.js';
 
 function hex(n) { return '0x' + n.toString(16).toUpperCase(); }
 
@@ -326,6 +327,10 @@ function guidLine(g, e) {
     `<button type="button" data-copy="${esc(text)}" title="${esc(text)}">${esc(label)}</button>`).join(' ')} <span class="copied" aria-live="polite"></span></p>`;
 }
 
+// Links to headers declaring the page's interfaces (see headers.js).
+const headerLinks = () => '<p class="copyas"><span class="k">Header</span> <a class="btn" href="?header=c" title="Structs of function pointers, for C and Ghidra">C</a> '
+  + '<a class="btn" href="?header=cpp" title="Virtual methods, for MSVC">C++</a></p>';
+
 // ---------------------------------------------------------------- pages
 // A page is { title, description, path, main }; path is its canonical URL's. The document around it: shell().
 
@@ -351,7 +356,7 @@ export function itemPage(e, namesakes = []) {
     title: e.guid && !e.name.includes(e.guid) ? `${e.name} {${e.guid}}` : e.name,
     description: describe(e),
     path: urlOf(e),
-    main: `<div class="kind">${esc(e.kind)}</div><h1>${esc(e.name)}</h1>${nameFrom(e)}${e.guid ? guidLine(e.guid, e) : ''}${sameName(namesakes)}${entityBody(e)}`,
+    main: `<div class="kind">${esc(e.kind)}</div><h1>${esc(e.name)}</h1>${nameFrom(e)}${e.guid ? guidLine(e.guid, e) : ''}${e.guid && declarable(e) ? headerLinks() : ''}${sameName(namesakes)}${entityBody(e)}`,
   };
 }
 
@@ -378,7 +383,7 @@ export function guidPage(g, es) {
   const isRich = e => e.vtable || e.winrt || e.dispatch || e.members || e.implements || e.library || e.alias_of || e.doc || e.registrations || e.proxy_for || e.proxies || e.classes || e.implementers;
   const rich = es.filter(isRich);
   const simple = es.filter(e => !isRich(e)).sort((a, b) => (a.pid ?? -1) - (b.pid ?? -1) || a.name.localeCompare(b.name));
-  let h = `<div class="kind">${es.length} items share this GUID</div><h1 class="g">{${esc(g)}}</h1>${guidLine(g)}`;
+  let h = `<div class="kind">${es.length} items share this GUID</div><h1 class="g">{${esc(g)}}</h1>${guidLine(g)}${es.some(declarable) ? headerLinks() : ''}`;
   if (simple.length) {
     h += `<table class="vt"><thead><tr><th>Name</th><th>Kind</th><th>PID</th><th>Defined in</th></tr></thead><tbody>${simple.map(e =>
       `<tr><td class="m">${esc(e.name)}</td><td>${esc(e.kind)}</td><td>${e.pid ?? ''}</td><td>${e.headers ? `<code>${esc(e.headers[0][0])}</code>` : ''}</td></tr>`).join('')}</tbody></table>`;
@@ -404,7 +409,7 @@ export function implementationPage(e) {
     const more = e.folded_count > e.folded.length ? `, \u2026 (${e.folded_count})` : '';
     h += `<p class="note">The linker folds identical vtables. ${e.folded_count === 1 ? 'Another class has' : 'Other classes have'} the same: ${e.folded.map(([n, url]) => classHtml(n, url)).join(', ')}${more}</p>`;
   }
-  h += `<h3>Interfaces</h3>${e.clsids.length ? `<p>Implements ${guidList(e.clsids, e, 50)}</p>` : ''}<p class="src">Found in ${FOUND[e.found]}</p>${answersTable(e, e)}`;
+  h += `<h3>Interfaces</h3>${e.interfaces.some(i => i.iid) ? headerLinks() : ''}${e.clsids.length ? `<p>Implements ${guidList(e.clsids, e, 50)}</p>` : ''}<p class="src">Found in ${FOUND[e.found]}</p>${answersTable(e, e)}`;
   return {
     title: clip(`${e.name} (${file})`),
     noindex: true,

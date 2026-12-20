@@ -260,6 +260,9 @@ impl<'p, 'a> Page<'p, 'a> {
             put("vtable", json!(self.vtable(id)));
             put("shape", json!({"by": f.shape, "extent": f.extent, "slots": f.slots, "vftables": f.vftables}));
             debug_assert!(f.extent != Extent::Exact || f.slots > 0);
+            // Which names in its signatures are interfaces, for headers to declare (worker/headers.js).
+            let refs: Vec<&str> = e.links.iter().filter(|&(_, &i)| self.item(i).kind().is_interface()).map(|(n, _)| n.as_str()).collect();
+            put("interface_refs", json!(refs));
         }
         let listed = |p: &mut Self, of: &HashMap<ItemId, Vec<ItemId>>| -> Vec<&'a str> { of.get(&id).into_iter().flatten().map(|&i| p.name(i)).collect() };
         put("default_for", json!(listed(&mut self, &reverse.default_for)));

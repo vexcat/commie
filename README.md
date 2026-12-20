@@ -416,6 +416,16 @@ Routes:
   only one of that spelling), else the CLSID its class factory makes it for, else the RVA of its main vtable. Classes
   whose vtables the linker folded link to each other. These URLs change with the build, and as classes are identified
   better. Interfaces and coclasses link here; search doesn't find them, and they are `noindex` and not in the sitemap.
+* `?header=c` or `?header=cpp` on a `/g/` or `/impl/` page: a header (`text/plain`) declaring its interfaces, or
+  every interface the class answers, one after another; not WinRT's (`crates/site/worker/headers.js`). The C is
+  for Ghidra as much as for compilers: `IFooVtbl`, a struct of `__stdcall` function pointers with every method,
+  inherited ones too, and `IFoo`, a struct with only `lpVtbl`. References become pointers, struct tags the SDK's
+  typedefs, and a method returning a struct by value takes a pointer to where it goes, as MIDL's C has it. The
+  C++ is for MSVC: `__declspec(uuid)` structs of pure virtual methods. Bases that `<windows.h>` doesn't
+  declare come first, and repeated names are renamed by slot unless they can be overloads (MSVC lays
+  those out in reverse). Both use MIDL's include guards (`__IFoo_INTERFACE_DEFINED__`), so they can be
+  used with the SDK's headers. Types C or C++ can't name (templates, NDR's anonymous structs) become
+  void pointers, or opaque structs when passed by value, with the original spelling in a comment.
 * `/?q=`: search. Method hits link to `/g/<guid>#m-<Method>`.
 * Anything else is a 404. For an unknown GUID or name, the browser then searches for it.
 
