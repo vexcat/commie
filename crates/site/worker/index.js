@@ -1,10 +1,12 @@
-// Cloudflare Worker: renders the page of a GUID, WinRT type or implementation from the data files, and passes
-// /data/ through. (/static/, robots.txt and the sitemaps are served without it: see wrangler.toml.)
+// Cloudflare Worker: renders the page of a GUID, WinRT type or implementation from the data files, searches
+// them (/?q=, and /search.json for the browser's search as you type), and passes /data/ through. (/static/,
+// robots.txt and the sitemaps are served without it: see wrangler.toml.)
 //
 // Responses are kept by Workers Cache, which sits in front of this and is keyed by path, query and
 // Worker version, but not by host: nothing here may depend on the request's host. A deployment
 // (which is also how data changes) starts with an empty cache, so anything may stay in it for long.
-import { normGuid, reader, urlOf } from '../web/common.js';
+import { normGuid, reader, renderResults, urlOf } from '../web/common.js';
+import { searcher } from '../web/search.js';
 import { declarable, implementationInterfaces, makeHeader } from './headers.js';
 import { choicePage, guidPage, homePage, implementationPage, missingPage, shell, winrtPage } from './render.js';
 
@@ -18,6 +20,15 @@ const headers = browserSeconds => ({
 
 const redirect = path => ({ redirect: path });
 
+// The query of /?q= or /search.json?q=, as searched for: '' if none.
+const query = url => (url.searchParams.get('q') || '').trim();
+
+// A page shown with the results of searching for q over it; the browser shows the page again when the
+// search is cleared.
+async function withResults(page, q, search) {
+  return { ...page, title: `Search: ${q}`, noindex: true, search: q, under: page, main: renderResults(await search(q), q) };
+}
+
 // The page for a URL: what render.js makes, or a redirect to the canonical one.
 async function route(url, data) {
   let path;
@@ -27,9 +38,8 @@ async function route(url, data) {
     return missingPage();
   }
   if (path === '/') {
-    // Searching happens in the browser, which shows results instead of this.
-    const q = url.searchParams.get('q');
-    return { ...homePage(await data.meta()), ...(q && { noindex: true, hidden: true }) };
+    const q = query(url);
+    return { ...homePage(await data.meta()), ...(q && { search: q }) };
   }
   let m;
   if ((m = path.match(/^\/g\/([^/]+)\/?$/))) {
@@ -106,13 +116,19 @@ export default {
     }
     try {
       const data = reader(path => env.ASSETS.fetch(new Request(new URL('/data/' + path, url))));
+      const search = searcher(data);
+      if (url.pathname === '/search.json') {
+        return new Response(JSON.stringify(await search(query(url))), { headers: { ...headers(3600),
+          'Content-Type': 'application/json; charset=utf-8', 'X-Robots-Tag': 'noindex' } });
+      }
       if (url.searchParams.has('header')) {
         const h = await header(url, data);
         if (!h) return new Response('No interfaces to declare.\n', { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'public, max-age=60' } });
         return new Response(h.text, { headers: { ...headers(3600), 'Content-Type': 'text/plain; charset=utf-8',
           'Content-Disposition': `inline; filename="${h.name}"`, 'X-Robots-Tag': 'noindex' } });
       }
-      const page = await route(url, data);
+      let page = await route(url, data);
+      if (page.search) page = await withResults(page, page.search, search);
       if (page.redirect) return new Response(null, { status: 301, headers: { ...headers(3600), Location: page.redirect } });
       const status = page.status || 200;
       return new Response(shell(page, (await data.meta()).url), { status, headers: headers(status === 200 ? 3600 : 60) });

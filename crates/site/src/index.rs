@@ -1,4 +1,4 @@
-//! What the client looks things up in: trigrams over a sorted name catalog, exact names, GUIDs.
+//! What search (`web/search.js`, run by the worker) looks things up in: trigrams over a sorted name catalog, exact names, GUIDs.
 use crate::Pages;
 use crate::output::Writer;
 use anyhow::Result;
@@ -83,7 +83,7 @@ pub fn write(pages: &Pages, w: &mut Writer) -> Result<usize> {
 mod tests {
     #[test]
     fn hash() {
-        // As web/app.js computes it.
+        // As web/common.js computes it.
         assert_eq!(super::fnv1a("a"), 0xe40c292c);
     }
 }

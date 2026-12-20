@@ -1,72 +1,36 @@
-// Search, over static index files (see crates/site/src/lib.rs). Pages themselves come from the worker.
-import { esc, normGuid, reader, renderResults, urlOf } from './common.js';
+// Search as you type, and copy buttons. Pages, and the first results of /?q=, come from the worker.
+import { esc, reader, renderResults } from './common.js';
 
-const { file, required, meta, entity, byName, byGuid } = reader(path => fetch('/data/' + path));
+// Where searching happens: 'worker' asks it (/search.json); 'local' runs search.js here, over the index
+// files in /data/, which the worker keeps serving.
+const SEARCH = 'worker';
 
-function toHex(s) { return [...new TextEncoder().encode(s)].map(b => b.toString(16).padStart(2, '0')).join(''); }
-
-async function catalog(nid) {
-  const m = await meta();
-  const chunk = await required(`c/${Math.floor(nid / m.catalog_chunk)}.json.gz`);
-  return chunk[nid % m.catalog_chunk];
-}
-
-async function postings(tri) {
-  const shard = await file(`t/${toHex([...tri].slice(0, 2).join(''))}.json.gz`) || {};
-  if (!Object.hasOwn(shard, tri)) return [];
-  let acc = 0;
-  return shard[tri].map(x => (acc += x));
-}
-
-const GUID_RE = /^\{?[0-9a-f]{8}(-[0-9a-f]{0,4}){0,4}[0-9a-f-]*\}?$/i;
+let local;
 async function search(q) {
-  q = q.trim();
-  if (!q) return [];
-  if (GUID_RE.test(q) && q.replace(/[^0-9a-f]/gi, '').length >= 8) {
-    const out = [];
-    for (const [g, ids] of await byGuid(normGuid(q))) for (const id of ids) {
-      const e = await entity(id);
-      out.push({ name: e.name, kind: e.kind, url: `/g/${g}` });
-    }
-    return out;
+  if (SEARCH === 'local') {
+    local ||= import('./search.js').then(({ searcher }) => searcher(reader(path => fetch('/data/' + path))));
+    return (await local)(q);
   }
-  const lc = q.toLowerCase();
-  const chars = [...lc];
-  if (chars.length < 3) {
-    const ids = await byName(q);
-    return Promise.all(ids.map(async id => { const e = await entity(id); return { name: e.name, kind: e.kind, url: urlOf(e) }; }));
-  }
-  const tris = new Set();
-  for (let i = 0; i + 3 <= chars.length; i++) tris.add(chars.slice(i, i + 3).join(''));
-  const lists = await Promise.all([...tris].map(postings));
-  lists.sort((a, b) => a.length - b.length);
-  let cand = lists[0] || [];
-  for (const l of lists.slice(1)) {
-    const s = new Set(l);
-    cand = cand.filter(x => s.has(x));
-    if (!cand.length) break;
-  }
-  // Name ids are ordered by (length, name), so earlier = shorter = better.
-  const out = [];
-  for (let i = 0; i < cand.length && out.length < 200; i += 64) {
-    const rows = await Promise.all(cand.slice(i, i + 64).map(catalog));
-    for (const [name, kind, url] of rows) if (name.toLowerCase().includes(lc)) out.push({ name, kind, url });
-  }
-  const rank = r => { const n = r.name.toLowerCase(); return n === lc ? 0 : n.startsWith(lc) ? 1 : n.includes('::' + lc) || n.endsWith('.' + lc) ? 2 : 3; };
-  return out.map((r, i) => [rank(r), i, r]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(x => x[2]).slice(0, 100);
+  const r = await fetch('/search.json?q=' + encodeURIComponent(q));
+  if (!r.ok) throw new Error(`Search failed (${r.status}).`);
+  return r.json();
 }
 
 // ---------------------------------------------------------------- page
 
 const main = document.getElementById('main');
 const box = document.getElementById('q');
-const param = () => new URLSearchParams(location.search).get('q') || '';
+const param = () => (new URLSearchParams(location.search).get('q') || '').trim();
 // What to show results for. (The worker's "not found" pages name something to search for.)
 const query = () => param() || main.dataset.search || '';
 
-// The page as the worker sent it, for when the search is cleared. (On /?q= that is the home page.)
-const page = { url: param() ? '/' : location.pathname, title: document.title, html: main.innerHTML };
-let shown = '';
+// The page, for when the search is cleared. When the worker sent results, it is under them (on /?q=, the
+// home page).
+const under = document.getElementById('page');
+const page = { url: param() ? '/' : location.pathname, title: under ? under.dataset.title : document.title,
+  html: under ? under.innerHTML : main.innerHTML };
+// What the worker sent results for.
+let shown = main.dataset.search || '';
 
 async function show() {
   const q = query();
@@ -84,7 +48,6 @@ async function show() {
   }
   document.title = q ? `Search: ${q}` : page.title;
   main.innerHTML = html;
-  main.hidden = false;
 }
 
 let timer;
@@ -124,6 +87,8 @@ document.addEventListener('click', ev => {
   clearTimeout(copiedTimer);
   copiedTimer = setTimeout(() => { status.textContent = ''; }, 1500);
 });
+// The results are already there as you type; without this script, the form asks the worker.
+box.form.addEventListener('submit', ev => ev.preventDefault());
 window.addEventListener('popstate', () => { box.value = param(); show(); });
 if (query()) box.value = query();
 show();

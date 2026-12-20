@@ -1,5 +1,5 @@
-// What the browser's search (app.js) and the worker's pages (worker/) share: reading data files,
-// looking items up, and listing them. Data layout: see crates/site/src/lib.rs.
+// What the worker's pages and search (worker/, search.js) and the browser (app.js) share: reading data
+// files, looking items up, and listing them. Data layout: see crates/site/src/lib.rs.
 
 export function esc(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 
@@ -12,25 +12,33 @@ function fnv1a(s) {
 const shard = s => (fnv1a(s) & 0xff).toString(16).padStart(2, '0');
 
 // Lookups over data files. fetchFile(path) gives the Response for a path under /data/.
-// Files are kept for as long as the returned object is.
+// Files read with file() are kept for as long as the returned object is.
 export function reader(fetchFile) {
   const cache = new Map();
+
+  // A data file as it is stored (usually gzip'd); null if there is no such file. Any other failure throws.
+  async function load(path) {
+    const r = await fetchFile(path);
+    if (r.status === 404) return null;
+    if (!r.ok) throw new Error(`${path}: ${r.status}`);
+    return new Uint8Array(await r.arrayBuffer());
+  }
+
+  // The JSON of what load() gave.
+  async function parse(buf) {
+    if (buf === null) return null;
+    // Assets are stored gzip'd; a server may already have decoded them.
+    if (buf[0] === 0x1f && buf[1] === 0x8b) {
+      const s = new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'));
+      buf = new Uint8Array(await new Response(s).arrayBuffer());
+    }
+    return JSON.parse(new TextDecoder().decode(buf));
+  }
 
   // A data file's JSON; null if there is no such file. Any other failure throws.
   function file(path) {
     if (cache.has(path)) return cache.get(path);
-    const p = (async () => {
-      const r = await fetchFile(path);
-      if (r.status === 404) return null;
-      if (!r.ok) throw new Error(`${path}: ${r.status}`);
-      let buf = new Uint8Array(await r.arrayBuffer());
-      // Assets are stored gzip'd; a server may already have decoded them.
-      if (buf[0] === 0x1f && buf[1] === 0x8b) {
-        const s = new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'));
-        buf = new Uint8Array(await new Response(s).arrayBuffer());
-      }
-      return JSON.parse(new TextDecoder().decode(buf));
-    })();
+    const p = load(path).then(parse);
     cache.set(path, p);
     p.catch(() => cache.delete(path));
     return p;
@@ -70,7 +78,7 @@ export function reader(fetchFile) {
     return Object.hasOwn(m, path) && Object.hasOwn(m[path], key) ? m[path][key] : null;
   }
 
-  return { file, required, meta, entity, byName, byGuid, byPlace };
+  return { load, parse, file, required, meta, entity, byName, byGuid, byPlace };
 }
 
 // GUIDs as the data has them: lowercase, no braces.

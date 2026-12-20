@@ -461,7 +461,7 @@ export function homePage(m) {
 // Several items that a name could mean.
 export const choicePage = (name, es) => ({ title: name, noindex: true, main: renderResults(es.map(e => ({ name: e.name, kind: e.kind, url: urlOf(e) })), name) });
 
-// search: what the browser then searches for, if anything.
+// search: what to show results for instead, if anything (see withResults() in index.js).
 export const missingPage = search => ({ status: 404, title: 'Not found', noindex: true, search, main: '<h1>Not found</h1>' });
 
 // The whole document. origin ("https://host") is where the site is published, if known.
@@ -480,8 +480,9 @@ ${head}<link rel="icon" href="/static/favicon.ico" sizes="32x32">
 <link rel="stylesheet" href="/static/app.css">
 <script type="module" src="/static/app.js"></script>
 </head><body>
-<header><input id="q" type="search" placeholder="Interface, class, method or GUID" autocomplete="off" autofocus></header>
-<main id="main"${p.search ? ` data-search="${esc(p.search)}"` : ''}${p.hidden ? ' hidden' : ''}>${p.main}</main>
+<header><form action="/" role="search"><input id="q" name="q" type="search" placeholder="Interface, class, method or GUID" autocomplete="off" autofocus${p.search ? ` value="${esc(p.search)}"` : ''}></form></header>
+<main id="main"${p.search ? ` data-search="${esc(p.search)}"` : ''}>${p.main}</main>
+${p.under ? `<template id="page" data-title="${esc(p.under.title)}">${p.under.main}</template>\n` : ''}
 </body></html>
 `;
 }

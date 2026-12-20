@@ -1,5 +1,5 @@
 //! The site: one JSON record per item with a page ([`pages`]) and per implementation
-//! ([`implementations`]), the indexes the client searches
+//! ([`implementations`]), the indexes searched (by the worker; `web/search.js`)
 //! ([`index`]), the sitemap ([`sitemap`]), and the static files around them, ready to publish. The
 //! worker (`worker/`) makes HTML pages of the records.
 //!
@@ -28,9 +28,11 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Static files, as the repository has them.
-const STATIC: [(&str, &[u8]); 5] = [
+const STATIC: [(&str, &[u8]); 6] = [
     ("app.js", include_bytes!("../web/app.js")),
     ("common.js", include_bytes!("../web/common.js")),
+    // Run by the worker; and by app.js, if it is set to search over data/ itself.
+    ("search.js", include_bytes!("../web/search.js")),
     ("app.css", include_bytes!("../web/app.css")),
     ("favicon.svg", include_bytes!("../web/favicon.svg")),
     // The same at 16, 32 and 48 pixels, for what doesn't take SVG.

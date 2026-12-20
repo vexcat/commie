@@ -437,9 +437,11 @@ indexes. It decides nothing about the data. Everything under `out/site/data` is 
 | `g/<xx>` | GUID → record ids; `xx` = first two hex digits of the GUID string |
 | `n/<xx>` | lowercase exact name/alias → record ids (backs `/winrt/` and short queries); `xx` = FNV-1a(name) & 0xff |
 
-Pages are HTML, rendered by the worker (`crates/site/worker`) from `g/`, `n/` or `i/` and `e/`. Searching happens in the
-browser (`crates/site/web/app.js`), which reads the same static files and decompresses them with
-`DecompressionStream('gzip')`, so they are served as-is. `crates/site/web/common.js` is what both use.
+Pages are HTML, rendered by the worker (`crates/site/worker`) from `g/`, `n/` or `i/` and `e/`. The worker also
+searches (`crates/site/web/search.js`), over `t/` and `c/`, reading the big files one at a time so that a search fits
+in a worker's memory. The browser (`crates/site/web/app.js`) asks it as you type. The data files are served as-is
+under `/data/` and decompressed with `DecompressionStream('gzip')`, so that `search.js` could also run in the browser
+(`SEARCH = 'local'` in `app.js`). `crates/site/web/common.js` is what they share.
 
 Beside `data/` go `robots.txt` and, if `--url` says where the site will be published, `sitemap.xml`: an index of
 `sitemap/<n>.xml`, which list every page but implementations' (50,000 each, the protocol's limit). Pages then also have canonical links.
@@ -466,8 +468,9 @@ Routes:
   those out in reverse). Both use MIDL's include guards (`__IFoo_INTERFACE_DEFINED__`), so they can be
   used with the SDK's headers. Types C or C++ can't name (templates, NDR's anonymous structs) become
   void pointers, or opaque structs when passed by value, with the original spelling in a comment.
-* `/?q=`: search. Method hits link to `/g/<guid>#m-<Method>`.
-* Anything else is a 404. For an unknown GUID or name, the browser then searches for it.
+* `/?q=`: search results (the home page under them). Method hits link to `/g/<guid>#m-<Method>`.
+* `/search.json?q=`: the same results as JSON, `[{name, kind, url}]`, at most 100.
+* Anything else is a 404. For an unknown GUID or name, it shows the results of searching for it.
 
 Record ids are internal to a build and never appear in URLs. GUID-less non-WinRT types (plain C++
 classes, IID-less interfaces) get no page; their methods appear in derived interfaces' vtables.

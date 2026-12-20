@@ -6,6 +6,7 @@
 body { margin:0; font:15px/1.5 system-ui, sans-serif; color:var(--fg); background:var(--bg); }
 /* Its contents line up with main's; its border goes across the window. */
 header { display:flex; gap:1rem; align-items:center; padding:.75rem calc(max(0px, (100% - 80rem) / 2) + 1.25rem); border-bottom:1px solid var(--line); position:sticky; top:0; background:var(--bg); }
+header form { flex:1; display:flex; }
 #q { flex:1; max-width:44rem; font:inherit; padding:.45rem .7rem; border:1px solid var(--line); border-radius:6px; background:var(--own); color:var(--fg); }
 main { margin:0 auto; padding:1rem 1.25rem 3rem; max-width:80rem; }
 a { color:var(--acc); }
